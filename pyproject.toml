@@ -1,0 +1,71 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "einpath"
+version = "0.1.0"
+description = "Fast C99 and pure-Python einsum tensor contraction path optimizer — drop-in for opt_einsum, NumPy, PyTorch, JAX, and cotengra"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Blake Jacobs" }]
+requires-python = ">=3.10"
+keywords = [
+    "einsum",
+    "opt_einsum",
+    "cotengra",
+    "tensor-network",
+    "contraction-path",
+    "quantum-circuits",
+    "numpy",
+    "pytorch",
+    "jax",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "Programming Language :: C",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Scientific/Engineering :: Mathematics",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+dependencies = []
+
+[project.optional-dependencies]
+opt-einsum = ["opt_einsum>=3.3"]
+cotengra = ["cotengra>=0.6", "opt_einsum>=3.3"]
+dev = ["pytest>=8.0", "numpy>=1.26", "opt_einsum>=3.3", "ruff>=0.6"]
+
+[project.urls]
+Homepage = "https://github.com/thisis-blake/einpath"
+Repository = "https://github.com/thisis-blake/einpath"
+Issues = "https://github.com/thisis-blake/einpath/issues"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+einpath = ["_c_src/*.c", "py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+ignore = ["E501"]

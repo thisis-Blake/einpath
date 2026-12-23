@@ -1,0 +1,70 @@
+# einpath
+
+> Fast zero-dependency C99 and pure-Python `einsum` tensor contraction path optimizer — drop-in for `opt_einsum`, NumPy, PyTorch, JAX, and `cotengra`.
+
+Repo: https://github.com/thisis-blake/einpath
+License: Apache-2.0
+
+## Install
+
+```bash
+pip install "git+https://github.com/thisis-blake/einpath.git"
+# Optional extras:
+pip install "einpath[opt-einsum] @ git+https://github.com/thisis-blake/einpath.git"
+pip install "einpath[cotengra] @ git+https://github.com/thisis-blake/einpath.git"
+```
+
+Zero runtime dependencies. Builds its C99 shared library automatically when a C compiler is available, or falls back transparently to a bit-exact pure-Python backend (`backend="python"`).
+
+## Quick API
+
+### 1. Drop-in with `opt_einsum` (works with NumPy, PyTorch, JAX, CuPy backends)
+
+```python
+import opt_einsum as oe
+import einpath
+
+out = oe.contract("ab,bc,cd->ad", x, y, z, optimize=einpath.Optimizer())
+```
+
+### 2. Standalone path finding (zero dependencies; directly compatible with `numpy.einsum`)
+
+```python
+import einpath
+
+inputs = [("a", "b"), ("b", "c"), ("c", "d")]
+output = ("a", "d")
+sizes = {"a": 16, "b": 64, "c": 32, "d": 16}
+
+path = einpath.find_path(inputs, output, sizes)
+# NumPy usage: np.einsum("ab,bc,cd->ad", x, y, z, optimize=["einsum_path", *path])
+```
+
+### 3. Fast millisecond initializer for `cotengra` subtree reconfiguration & slicing
+
+```python
+import einpath
+
+tree = einpath.cotengra_reconfigure(inputs, output, sizes, subtree_size=8)
+# Or build a ContractionTree without reconfiguring:
+tree = einpath.to_cotengra_tree(inputs, output, sizes)
+```
+
+## Modes & Options
+
+Pass to `einpath.Optimizer(...)`, `einpath.find_path(...)`, `einpath.to_cotengra_tree(...)`, or `einpath.cotengra_reconfigure(...)`:
+
+- `mode="1shot"` *(default)*: ~1 ms deterministic rollout + fast `k=5` local exact DP cleanup.
+- `mode="raw_1shot"`: deterministic 1-pass scoring without DP cleanup.
+- `mode="fast"`: 50 ms multi-start search + `k=7` DP polish on top-4 diverse trees.
+- `mode="balanced"`: 250 ms multi-start search + `k=7` DP polish on top-4 diverse trees.
+- `time_budget_ms`: custom multi-start time budget in milliseconds.
+- `variant`: `"compact"` *(default)*, `"primary"`, or `"linear"` (24-feature linear weights).
+- `polish_k`: override local exact DP subtree size (`0` to `7`).
+- `backend`: `"auto"` *(default)*, `"c"`, or `"python"`.
+- `path_format` (`find_path` only): `"linear"` *(default)* or `"ssa"`.
+
+## When to Use `einpath` (and When Not To)
+
+- **Best fit:** 20–500-tensor networks (quantum circuits like Sycamore-53, PEPS/Ising lattices, factorized ML layers, sparse hypergraphs) when `opt_einsum` greedy/auto is too costly or `cotengra` is too slow at 1–250 ms, or as a ~7 ms initializer before `cotengra` `subtree_reconfigure(k=8)` + `SliceFinder`.
+- **Use something else for:** uniform `d=2` graph treewidth (PACE 2017) or `#SAT` primal graphs where `MinFill + k=8` wins on average; multi-second unsliced searches (`2–10 s+`) where full `cotengra` wins unless seeded by `einpath`; networks exceeding 2,048 tensors or 2,048 indices (C99 cap, falls back to greedy with a warning).
