@@ -1,4 +1,4 @@
-"""Pure-Python fallback engine implementing the exact 24 features, rules, and subtree DP polish.
+"""Pure-Python fallback engine implementing the exact 30 features, rules, and subtree DP polish.
 
 Works with zero C compiler and zero external packages. Uses Python's arbitrary-precision integer
 bitmasks so hyperedge elimination and 1-hop lookahead stay exact and compact.
@@ -18,10 +18,12 @@ from einpath._engine import (
     MODE_MULTISTART,
     MODE_SINGLE,
     RULE_COMPACT,
-    RULE_LINEAR,
+    RULE_LINEAR_X,
     RULE_PRIMARY,
+    RULE_UNIFIED,
+    RULE_WEIGHT_COUNTS,
 )
-from einpath._rules import NUM_FEATURES
+from einpath._rules import unified_terms
 
 LOG10_2 = 0.30102999566398119521
 TOP_K_RESTARTS = 4
@@ -66,6 +68,11 @@ class _SplitMix64:
         return -math.log(-math.log(u))
 
 
+# libm exp2 (Python >= 3.11) matches the C engine bit-for-bit; ``2.0 ** d`` (pow) differs from exp2
+# in the last ulp for ~0.1% of inputs, which could flip rare near-ties between backends.
+_exp2 = getattr(math, "exp2", None) or (lambda x: 2.0**x)
+
+
 def _log2_add(a: float, b: float) -> float:
     if a < -1e20:
         return b
@@ -76,7 +83,7 @@ def _log2_add(a: float, b: float) -> float:
     d = b - a
     if d < -60.0:
         return a
-    return a + math.log2(1.0 + math.ldexp(1.0, 0) * (2.0**d))
+    return a + math.log2(1.0 + _exp2(d))
 
 
 def _log2_add3(a: float, b: float, c: float) -> float:
@@ -139,10 +146,15 @@ def _precompute_rule_terms(
             - (1.88028 * feat[11]) * (1.054329 + 0.222533 * feat[19])
         )
         return base, spatial, g
+    if rule_id == RULE_UNIFIED:
+        return unified_terms(feat)
     assert weights is not None
     s = weights[0] * feat[0]
     for k in range(1, 22):
         s += weights[k] * feat[k]
+    if rule_id == RULE_LINEAR_X:
+        for k in range(24, 30):
+            s += weights[k] * feat[k]
     return s, 0.0, 0.0
 
 
@@ -164,6 +176,9 @@ def _eval_live_score(
         s = c0 - (0.617531 * (1.291816 - 0.690904 * prog_frac)) * c1
         s += 0.4 * (pk if pk > -0.5 else -0.5)
         return s + (0.2 * (pk if pk > 0.0 else 0.0)) * c2
+    if rule_id == RULE_UNIFIED:
+        s = c0 + c1 * prog_frac
+        return s + c2 * (pk if pk > 0.0 else 0.0)
     assert weights is not None
     return (c0 + weights[22] * pk) + weights[23] * prog_frac
 
@@ -173,6 +188,7 @@ class _PrecompGraph:
         "all_one",
         "axis_pos",
         "comm",
+        "ctx_uniform_hyper",
         "init_adj",
         "init_deg",
         "init_legs",
@@ -227,6 +243,18 @@ class _PrecompGraph:
         self.init_deg = init_deg
         self.init_log2_size = init_log2_size
 
+        # Global regime context: uniform index dimensions x fraction of non-output hyperedges
+        uniform = m > 0 and all(idx_log2[e] == idx_log2[0] for e in range(1, m))
+        n_inner = 0
+        n_hyper = 0
+        for e in range(m):
+            if idx_is_output[e]:
+                continue
+            n_inner += 1
+            if init_deg[e] >= 3:
+                n_hyper += 1
+        self.ctx_uniform_hyper = float(n_hyper) / float(n_inner) if (uniform and n_inner > 0) else 0.0
+
         adj_w: list[dict[int, float]] = [{} for _ in range(n)]
         for e in range(m):
             d = init_deg[e]
@@ -247,7 +275,9 @@ class _PrecompGraph:
         init_adj = [0] * n
         for u in range(n):
             row_u = adj_w[u]
-            for v in sorted(row_u.keys()):
+            # Upper-triangular keys only (v > u): mirrored lower entries are added below and must
+            # not be visited again, or degrees double and neighbor lists gain duplicates.
+            for v in sorted(k for k in row_u if k > u):
                 w_uv = row_u[v]
                 if w_uv > 0.0:
                     adj_w[v][u] = w_uv
@@ -745,13 +775,20 @@ def run_python_engine(
     t0 = time.perf_counter()
     if n_tensors < 2:
         raise ValueError("n_tensors must be >= 2")
-    if rule_id == RULE_LINEAR and (weights is None or len(weights) != NUM_FEATURES):
-        raise ValueError(f"linear rule requires exactly {NUM_FEATURES} weights")
+    if rule_id in RULE_WEIGHT_COUNTS:
+        need_w = RULE_WEIGHT_COUNTS[rule_id]
+        if weights is None or len(weights) != need_w:
+            raise ValueError(f"rule {rule_id} requires exactly {need_w} weights")
+    elif rule_id not in (RULE_COMPACT, RULE_PRIMARY, RULE_UNIFIED):
+        raise ValueError(f"unknown rule id {rule_id}")
+    ext = rule_id in (RULE_UNIFIED, RULE_LINEAR_X)
 
     pg = _PrecompGraph(n_tensors, n_indices, tensor_ptr, tensor_idx, idx_log2, idx_is_output)
     n = pg.n
     m = pg.m
     all_one = pg.all_one
+    output_mask = pg.output_mask
+    ctx_uniform_hyper = pg.ctx_uniform_hyper
 
     max_r = 1 if mode == MODE_SINGLE else max(1, max_restarts)
     if mode == MODE_MULTISTART and max_time_ms > 0.0 and max_r < 100000:
@@ -797,6 +834,14 @@ def run_python_engine(
 
         act_list = list(range(n))
         node_ver = [1] * n
+
+        # Primal co-occurrence rows (extended features only): pco[e] = union of legs containing e
+        pco = [0] * m
+        if ext:
+            for u in range(n):
+                lu0 = legs[u]
+                for e in _iter_bits(lu0):
+                    pco[e] |= lu0
         # Per-u dict/sorted list of v > u -> [ver, log_out, imb, shn, c0, c1, c2]
         adj_cache: list[list[list[float | int]]] = [[] for _ in range(n)]
         for u in range(n):
@@ -848,6 +893,8 @@ def run_python_engine(
             best_la_delta = 0.0
             best_la_flops = 0.0
             found_la = False
+            nbr_lsum = 0.0
+            nbr_cnt = 0
             e2_after = (elim_on_2 & ~elim) | (hyp_surv & rem3_mask)
             e1_after = elim_on_1 & ~elim
             nb_m = (adj[u] | adj[v]) & uv_clear
@@ -870,6 +917,9 @@ def run_python_engine(
                 if not found_la or lf < best_la_flops:
                     best_la_flops = lf
                 found_la = True
+                if ext:
+                    nbr_lsum += lsize[z]
+                    nbr_cnt += 1
 
             dx1 = x1[u] - x1[v]
             dx2 = x2[u] - x2[v]
@@ -898,7 +948,43 @@ def run_python_engine(
                 0.5 * (axis_pos[u] + axis_pos[v]),
                 0.0,
                 0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
             ]
+            if ext:
+                # Exact primal-graph (index co-occurrence) elimination features
+                b_side = out_m & lv & ~lu
+                a_side = out_m & lu & ~lv
+                n_b = b_side.bit_count()
+                fill = 0
+                n_a = 0
+                for a in _iter_bits(a_side):
+                    n_a += 1
+                    fill += (b_side & ~pco[a]).bit_count()
+                bucket_min = 0.0
+                found_bucket = False
+                for e in _iter_bits(sh & ~output_mask):
+                    pe = pco[e]
+                    if all_one:
+                        c = float(pe.bit_count() - 1)
+                    else:
+                        c = 0.0
+                        for x in _iter_bits(pe):
+                            if x != e:
+                                c += idx_log2[x]
+                    if not found_bucket or c < bucket_min:
+                        bucket_min = c
+                    found_bucket = True
+                feat[24] = math.log2(1.0 + float(fill))
+                feat[25] = float(fill) / (float(n_a) * float(n_b)) if (n_a > 0 and n_b > 0) else 0.0
+                feat[26] = 1.0 if (fill == 0 and elim != 0) else 0.0
+                feat[27] = bucket_min if found_bucket else log_out
+                feat[28] = (log_out - nbr_lsum / float(nbr_cnt)) if nbr_cnt > 0 else 0.0
+                feat[29] = ctx_uniform_hyper
             c0, c1, c2 = _precompute_rule_terms(rule_id, weights, feat)
             return log_out, imb, shn, c0, c1, c2
 
@@ -1066,6 +1152,12 @@ def run_python_engine(
                         elim_on_2 |= bit
                     elif rc == 3:
                         rem3_mask |= bit
+
+            if ext:
+                # Merged tensor's legs become a primal clique; eliminated indices leave every row
+                keep_rows = ~(uni & ~out_m)
+                for a in _iter_bits(out_m):
+                    pco[a] = (pco[a] | out_m) & keep_rows
 
             mu_d = float(mass[u])
             mv_d = float(mass[v])

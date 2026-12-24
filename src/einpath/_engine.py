@@ -18,14 +18,19 @@ import threading
 from collections.abc import Sequence
 from pathlib import Path
 
-from einpath._rules import NUM_FEATURES
+from einpath._rules import NUM_FEATURES, NUM_FEATURES_V1
 
-MAX_TENSORS = 2048
-MAX_INDICES = 2048
+ABI_VERSION = 2
+MAX_TENSORS = 16384
+MAX_INDICES = 32768
 
 RULE_COMPACT = 0
 RULE_PRIMARY = 1
 RULE_LINEAR = 2
+RULE_UNIFIED = 3
+RULE_LINEAR_X = 4
+
+RULE_WEIGHT_COUNTS: dict[int, int] = {RULE_LINEAR: NUM_FEATURES_V1, RULE_LINEAR_X: NUM_FEATURES}
 
 MODE_SINGLE = 0
 MODE_MULTISTART = 1
@@ -37,6 +42,7 @@ EINPATH_ERR_LIMITS = 1
 EINPATH_ERR_INVALID_TREE = 2
 EINPATH_ERR_BAD_RULE = 3
 EINPATH_ERR_OOM = 4
+EINPATH_ERR_BAD_INPUT = 5
 
 ERROR_NAMES: dict[int, str] = {
     EINPATH_OK: "ok",
@@ -44,7 +50,12 @@ ERROR_NAMES: dict[int, str] = {
     EINPATH_ERR_INVALID_TREE: "invalid_contraction_tree",
     EINPATH_ERR_BAD_RULE: "invalid_scoring_rule",
     EINPATH_ERR_OOM: "out_of_memory",
+    EINPATH_ERR_BAD_INPUT: "malformed_graph_input",
 }
+
+
+class EngineCapacityError(RuntimeError):
+    """Raised when the C99 engine rejects a graph for size or memory reasons (callers may fall back)."""
 
 
 class EinpathGraphC(ctypes.Structure):
@@ -126,6 +137,17 @@ def _find_prebuilt_lib() -> Path | None:
     return None
 
 
+def _abi_ok(lib: ctypes.CDLL) -> bool:
+    """Return True if ``lib`` exports the current engine ABI (rejects stale pre-v0.2 builds)."""
+    try:
+        fn = lib.einpath_abi_version
+    except AttributeError:
+        return False
+    fn.argtypes = []
+    fn.restype = ctypes.c_int32
+    return int(fn()) == ABI_VERSION
+
+
 def _compile_on_demand() -> Path | None:
     global _C_LIB_ERROR
     src_path = Path(__file__).resolve().parent / "_c_src" / "einpath_engine.c"
@@ -178,6 +200,12 @@ def _compile_on_demand() -> Path | None:
 
 
 def _configure_cdll(lib: ctypes.CDLL) -> ctypes.CDLL:
+    lib.einpath_limits.argtypes = [
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+    ]
+    lib.einpath_limits.restype = None
     lib.einpath_eval.argtypes = [
         ctypes.POINTER(EinpathGraphC),
         ctypes.c_int32,
@@ -209,21 +237,51 @@ def get_c_lib() -> ctypes.CDLL | None:
         if os.environ.get("EINPATH_PURE_PYTHON", "").lower() in {"1", "true", "yes"}:
             _C_LIB_ERROR = "disabled via EINPATH_PURE_PYTHON"
             return None
-        lib_path = _find_prebuilt_lib() or _compile_on_demand()
+        candidates: list[Path | None] = [_find_prebuilt_lib()]
+        for lib_path in candidates:
+            if lib_path is None:
+                continue
+            try:
+                lib = ctypes.CDLL(str(lib_path))
+            except OSError as exc:
+                _C_LIB_ERROR = f"failed loading {lib_path}: {exc}"
+                continue
+            if _abi_ok(lib):
+                _C_LIB = _configure_cdll(lib)
+                _C_LIB_ERROR = None
+                return _C_LIB
+            _C_LIB_ERROR = f"ignoring stale engine build at {lib_path} (ABI != {ABI_VERSION})"
+        lib_path = _compile_on_demand()
         if lib_path is None:
             return None
         try:
-            _C_LIB = _configure_cdll(ctypes.CDLL(str(lib_path)))
-            _C_LIB_ERROR = None
+            lib = ctypes.CDLL(str(lib_path))
         except OSError as exc:
             _C_LIB_ERROR = f"failed loading {lib_path}: {exc}"
             _C_LIB = None
+            return None
+        if not _abi_ok(lib):
+            _C_LIB_ERROR = f"compiled engine at {lib_path} reports an unexpected ABI"
+            _C_LIB = None
+            return None
+        _C_LIB = _configure_cdll(lib)
+        _C_LIB_ERROR = None
         return _C_LIB
 
 
 def last_c_lib_error() -> str | None:
     """Return the last reason the C99 library could not be loaded, if any."""
     return _C_LIB_ERROR
+
+
+def engine_limits() -> tuple[int, int]:
+    """Return ``(max_tensors, max_indices)`` supported by the loaded C99 engine (or the defaults)."""
+    lib = get_c_lib()
+    if lib is None:
+        return MAX_TENSORS, MAX_INDICES
+    mt, mi, nf = ctypes.c_int32(0), ctypes.c_int32(0), ctypes.c_int32(0)
+    lib.einpath_limits(ctypes.byref(mt), ctypes.byref(mi), ctypes.byref(nf))
+    return int(mt.value), int(mi.value)
 
 
 def run_c_engine(
@@ -272,10 +330,11 @@ def run_c_engine(
 
     w_ptr = None
     w_arr = None
-    if rule_id == RULE_LINEAR:
-        if weights is None or len(weights) != NUM_FEATURES:
-            raise ValueError(f"linear rule requires exactly {NUM_FEATURES} weights")
-        w_arr = (double * NUM_FEATURES)(*(float(x) for x in weights))
+    n_w = RULE_WEIGHT_COUNTS.get(rule_id)
+    if n_w is not None:
+        if weights is None or len(weights) != n_w:
+            raise ValueError(f"linear rule {rule_id} requires exactly {n_w} weights")
+        w_arr = (double * n_w)(*(float(x) for x in weights))
         w_ptr = w_arr
 
     left = (int32 * (n_tensors - 1))()
@@ -299,12 +358,15 @@ def run_c_engine(
     )
     if rc != EINPATH_OK:
         reason = ERROR_NAMES.get(rc, f"error code {rc}")
+        if rc in (EINPATH_ERR_LIMITS, EINPATH_ERR_OOM):
+            raise EngineCapacityError(f"einpath C99 engine failed: {reason}")
         raise RuntimeError(f"einpath C99 engine failed: {reason}")
     ssa_path = [(int(left[i]), int(right[i])) for i in range(n_tensors - 1)]
     return ssa_path, result
 
 
 __all__ = [
+    "ABI_VERSION",
     "EINPATH_OK",
     "FLAG_NO_INCREMENTAL",
     "MAX_INDICES",
@@ -313,8 +375,13 @@ __all__ = [
     "MODE_SINGLE",
     "RULE_COMPACT",
     "RULE_LINEAR",
+    "RULE_LINEAR_X",
     "RULE_PRIMARY",
+    "RULE_UNIFIED",
+    "RULE_WEIGHT_COUNTS",
     "EinpathOutC",
+    "EngineCapacityError",
+    "engine_limits",
     "get_c_lib",
     "last_c_lib_error",
     "run_c_engine",

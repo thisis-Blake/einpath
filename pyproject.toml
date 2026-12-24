@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "einpath"
-version = "0.1.0"
-description = "Fast C99 and pure-Python einsum tensor contraction path optimizer — drop-in for opt_einsum, NumPy, PyTorch, JAX, and cotengra"
+version = "0.2.0"
+description = "Fast C99 and pure-Python einsum tensor contraction path optimizer: a drop-in for opt_einsum, NumPy, PyTorch, JAX, and cotengra"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -44,9 +44,9 @@ cotengra = ["cotengra>=0.6", "opt_einsum>=3.3"]
 dev = ["pytest>=8.0", "numpy>=1.26", "opt_einsum>=3.3", "ruff>=0.6"]
 
 [project.urls]
-Homepage = "https://github.com/thisis-blake/einpath"
-Repository = "https://github.com/thisis-blake/einpath"
-Issues = "https://github.com/thisis-blake/einpath/issues"
+Homepage = "https://github.com/thisis-Blake/einpath"
+Repository = "https://github.com/thisis-Blake/einpath"
+Issues = "https://github.com/thisis-Blake/einpath/issues"
 
 [tool.setuptools]
 package-dir = { "" = "src" }

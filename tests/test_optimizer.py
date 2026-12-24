@@ -315,9 +315,9 @@ def test_contraction_matches_numpy_and_opt_einsum(name: str, mode: Any, variant:
     rng = np.random.default_rng(20261223)
 
     ints = [rng.integers(-9, 10, size=shape) for shape in shapes]
-    ours = oe.contract(equation, *ints, optimize=optimizer)
-    np.testing.assert_array_equal(ours, np.einsum(equation, *ints, optimize=NUMPY_GREEDY))
-    np.testing.assert_array_equal(ours, oe.contract(equation, *ints, optimize="greedy"))
+    got = oe.contract(equation, *ints, optimize=optimizer)
+    np.testing.assert_array_equal(got, np.einsum(equation, *ints, optimize=NUMPY_GREEDY))
+    np.testing.assert_array_equal(got, oe.contract(equation, *ints, optimize="greedy"))
     assert optimizer.last_search is not None
     assert optimizer.last_search.backend in {"c", "python"}
 
@@ -337,8 +337,8 @@ def test_matches_unoptimized_einsum_loop() -> None:
         arrays = [rng.integers(-9, 10, size=shape) for shape in shapes]
         expected = np.einsum(equation, *arrays, optimize=False)
         for variant in (*VARIANTS, "linear"):
-            ours = oe.contract(equation, *arrays, optimize=Optimizer(variant=variant))
-            np.testing.assert_array_equal(ours, expected)
+            got = oe.contract(equation, *arrays, optimize=Optimizer(variant=variant))
+            np.testing.assert_array_equal(got, expected)
 
 
 def test_circuit_amplitudes_match_state_vector_simulation() -> None:
@@ -465,15 +465,15 @@ def test_awkward_inputs(equation: str, shapes: list[tuple[int, ...]]) -> None:
     rng = np.random.default_rng(3)
     arrays = [rng.integers(-9, 10, size=shape) for shape in shapes]
     for mode in ("1shot", "fast"):
-        ours = oe.contract(equation, *arrays, optimize=Optimizer(mode))
-        np.testing.assert_array_equal(ours, np.einsum(equation, *arrays))
+        got = oe.contract(equation, *arrays, optimize=Optimizer(mode))
+        np.testing.assert_array_equal(got, np.einsum(equation, *arrays))
 
 
 def test_broadcast_dimensions_and_mixed_label_types() -> None:
     rng = np.random.default_rng(4)
     arrays = [rng.integers(-9, 10, size=s) for s in [(4, 1), (5, 3), (3, 2), (2, 6)]]
-    ours = oe.contract("ab,bc,cd,de->ae", *arrays, optimize=Optimizer())
-    np.testing.assert_array_equal(ours, oe.contract("ab,bc,cd,de->ae", *arrays, optimize="greedy"))
+    got = oe.contract("ab,bc,cd,de->ae", *arrays, optimize=Optimizer())
+    np.testing.assert_array_equal(got, oe.contract("ab,bc,cd,de->ae", *arrays, optimize="greedy"))
 
     terms = [frozenset({1, "a"}), frozenset({"a", (2, 3)}), frozenset({(2, 3), 4}), frozenset({4, 5})]
     sizes = {1: 3, "a": 4, (2, 3): 5, 4: 6, 5: 7}
@@ -508,15 +508,20 @@ def test_more_than_64_indices_and_large_500_tensor_graph() -> None:
 
 
 def test_networks_beyond_engine_limits_fall_back_with_warning() -> None:
-    n = 2100
-    terms = [frozenset({f"x{i}", f"x{i + 1}"}) for i in range(n)]
-    sizes = {f"x{i}": 2 for i in range(n + 1)}
+    # 3 tensors but 32,801 indices: beyond the v0.2 engine's 32,768-index limit.
+    half = 16_400
+    terms = [
+        frozenset({f"a{i}" for i in range(half)} | {"x"}),
+        frozenset({f"b{i}" for i in range(half)} | {"x"}),
+        frozenset({"x", "y"}),
+    ]
+    sizes = {ix: 2 for t in terms for ix in t}
     opt = Optimizer("1shot")
-    with pytest.warns(RuntimeWarning, match="2100 tensors with 2101 indices exceed"):
-        path = opt(terms, frozenset({"x0", f"x{n}"}), sizes)
+    with pytest.warns(RuntimeWarning, match="3 tensors with 32801 indices exceed"):
+        path = opt(terms, frozenset({"y"}), sizes)
     assert opt.last_search is not None
     assert opt.last_search.backend == "fallback_greedy"
-    assert len(path) == n - 1
+    assert len(path) == 2
 
 
 # ---------------------------------------------------------------------------------------------

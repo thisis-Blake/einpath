@@ -50,9 +50,9 @@ def test_to_cotengra_tree_and_reconfigure_multi_char_labels() -> None:
     eq = ",".join("".join(sym[ix] for ix in t) for t in inputs) + "->"
     rng = np.random.default_rng(42)
     arrays = [rng.normal(size=tuple(sd[ix] for ix in t)) for t in inputs]
-    ours = oe.contract(eq, *arrays, optimize=tr1.get_path())
+    got = oe.contract(eq, *arrays, optimize=tr1.get_path())
     ref = oe.contract(eq, *arrays, optimize="greedy")
-    assert np.allclose(ours, ref, rtol=1e-9)
+    assert np.allclose(got, ref, rtol=1e-9)
 
 
 def test_cotengra_reconfigure_single_char_and_int_labels_and_python_backend() -> None:

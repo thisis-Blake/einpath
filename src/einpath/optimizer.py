@@ -28,12 +28,20 @@ from einpath._engine import (
     MODE_SINGLE,
     RULE_COMPACT,
     RULE_LINEAR,
+    RULE_LINEAR_X,
     RULE_PRIMARY,
+    RULE_UNIFIED,
+    EngineCapacityError,
     get_c_lib,
     run_c_engine,
 )
 from einpath._fallback import run_python_engine
-from einpath._rules import LINEAR_CONTROL_WEIGHTS, NUM_FEATURES
+from einpath._rules import (
+    LINEAR_CONTROL_WEIGHTS,
+    LINEAR_X_CONTROL_WEIGHTS,
+    NUM_FEATURES,
+    NUM_FEATURES_V1,
+)
 
 try:
     import opt_einsum as _opt_einsum
@@ -46,7 +54,7 @@ except ImportError:  # pragma: no cover - verified explicitly in bare-import tes
 
 
 Mode = Literal["1shot", "raw_1shot", "fast", "balanced"]
-Variant = Literal["compact", "primary", "linear"]
+Variant = Literal["compact", "primary", "linear", "unified", "linear30"]
 Backend = Literal["auto", "c", "python"]
 PathFormat = Literal["linear", "ssa"]
 Path = list[tuple[int, ...]]
@@ -54,12 +62,23 @@ Term = frozenset[Any]
 
 DEFAULT_SEED = 20261223
 _EXACT_TENSORS = 7
+# v0.1.0 engine cap. Above it v0.1.0 returned opt_einsum's greedy path; v0.2 runs the engine there
+# and also computes that greedy path, keeping whichever has fewer exact FLOPs ("greedy guard"), so
+# large networks are never worse than under v0.1.0. Standard sizes are untouched (bit-exact).
+LEGACY_ENGINE_CAP = 2048
 _UNLIMITED: frozenset[Any] = frozenset({None, -1, math.inf})
 
 _RULE_IDS: dict[str, int] = {
     "compact": RULE_COMPACT,
     "primary": RULE_PRIMARY,
     "linear": RULE_LINEAR,
+    "unified": RULE_UNIFIED,
+    "linear30": RULE_LINEAR_X,
+}
+
+_LINEAR_DEFAULTS: dict[str, tuple[tuple[float, ...], int]] = {
+    "linear": (LINEAR_CONTROL_WEIGHTS, NUM_FEATURES_V1),
+    "linear30": (LINEAR_X_CONTROL_WEIGHTS, NUM_FEATURES),
 }
 
 
@@ -91,6 +110,52 @@ class SearchStats:
     memory_limited: bool = False
     log10_flops: float | None = None
     log2_peak: float | None = None
+    greedy_guard: bool = False
+
+
+def _linear_to_ssa(n_tensors: int, path: Sequence[tuple[int, ...]]) -> list[tuple[int, int]]:
+    """Convert an opt_einsum linear path of pairwise steps to SSA pairs."""
+    ids = list(range(n_tensors))
+    nxt = n_tensors
+    ssa: list[tuple[int, int]] = []
+    for step in path:
+        if len(step) != 2:
+            raise ValueError("only pairwise linear paths can be converted to SSA")
+        i, j = sorted(step)
+        b = ids.pop(j)
+        a = ids.pop(i)
+        ssa.append((a, b))
+        ids.append(nxt)
+        nxt += 1
+    return ssa
+
+
+def _ssa_exact_cost(
+    terms: Sequence[Term], out: Term, size_dict: Mapping[Any, int], ssa: Sequence[tuple[int, int]]
+) -> tuple[int, int]:
+    """Exact integer (total FLOPs, peak intermediate size) of an SSA path (product-of-dims model)."""
+    remaining = Counter(ix for t in terms for ix in t)
+    legs: dict[int, Term] = dict(enumerate(terms))
+    nxt = len(terms)
+    total = 0
+    peak = max((math.prod(int(size_dict[ix]) for ix in t) for t in terms), default=1)
+    for u, v in ssa:
+        lu = legs.pop(u)
+        lv = legs.pop(v)
+        involved = lu | lv
+        total += math.prod(int(size_dict[ix]) for ix in involved)
+        res = []
+        for ix in involved:
+            cnt = (ix in lu) + (ix in lv)
+            keep = ix in out or remaining[ix] > cnt
+            remaining[ix] += (1 if keep else 0) - cnt
+            if keep:
+                res.append(ix)
+        rset = frozenset(res)
+        peak = max(peak, math.prod(int(size_dict[ix]) for ix in rset))
+        legs[nxt] = rset
+        nxt += 1
+    return total, peak
 
 
 def ssa_to_linear(n_tensors: int, ssa_path: Sequence[tuple[int, ...]]) -> Path:
@@ -248,7 +313,9 @@ class Optimizer(_BaseOptimizer):
         - ``"fast"``: 50 ms multi-start search with ``k=7`` DP polish on the top-4 diverse trees.
         - ``"balanced"``: 250 ms multi-start search with ``k=7`` DP polish on the top-4 diverse trees.
     variant:
-        ``"compact"`` (default, 10-line nonlinear rule), ``"primary"``, or ``"linear"``.
+        ``"compact"`` (default, 10-line nonlinear rule), ``"primary"``, ``"unified"`` (v0.2 rule
+        with exact elimination / fill-in features), ``"linear"`` (24-feature linear control), or
+        ``"linear30"`` (30-feature linear control).
     time_budget_ms:
         Optional custom wall-clock budget in milliseconds. When set to a positive number, enables
         multi-start search with that budget regardless of ``mode``.
@@ -259,8 +326,8 @@ class Optimizer(_BaseOptimizer):
     backend:
         ``"auto"`` (C99 when available, otherwise pure-Python fallback), ``"c"``, or ``"python"``.
     weights:
-        Optional 24-element weight vector used when ``variant="linear"`` (defaults to the
-        pre-fitted CMA-ES linear control weights).
+        Optional weight vector for the linear variants (24 elements for ``"linear"``, 30 for
+        ``"linear30"``; defaults to the pre-fitted CMA-ES linear control weights).
     """
 
     def __init__(
@@ -284,13 +351,16 @@ class Optimizer(_BaseOptimizer):
             raise ValueError(f"time_budget_ms must be non-negative, got {time_budget_ms!r}")
         if polish_k is not None and not (0 <= polish_k <= 7):
             raise ValueError(f"polish_k must be in 0..7, got {polish_k!r}")
-        if variant == "linear":
-            w = tuple(LINEAR_CONTROL_WEIGHTS if weights is None else (float(x) for x in weights))
-            if len(w) != NUM_FEATURES:
-                raise ValueError(f"weights must have length {NUM_FEATURES}, got {len(w)}")
+        if variant in _LINEAR_DEFAULTS:
+            default_w, n_w = _LINEAR_DEFAULTS[variant]
+            w = tuple(default_w if weights is None else (float(x) for x in weights))
+            if len(w) != n_w:
+                raise ValueError(f"weights must have length {n_w} for variant={variant!r}, got {len(w)}")
+            if not all(math.isfinite(x) for x in w):
+                raise ValueError("weights must be finite")
             self._weights: tuple[float, ...] | None = w
         elif weights is not None:
-            raise ValueError("weights may only be supplied when variant='linear'")
+            raise ValueError("weights may only be supplied when variant is 'linear' or 'linear30'")
         else:
             self._weights = None
 
@@ -427,8 +497,46 @@ class Optimizer(_BaseOptimizer):
                 log2_peak=res_py.log2_peak,
             )
 
+        if (n > LEGACY_ENGINE_CAP or len(labels) > LEGACY_ENGINE_CAP) and _opt_einsum is not None:
+            ssa, stats = self._greedy_guard(terms, out, size_dict, list(ssa), stats, t0)
+
         self.last_search = stats
         return ssa, stats
+
+    def _greedy_guard(
+        self,
+        terms: list[Term],
+        out: Term,
+        size_dict: Mapping[Any, int],
+        ssa: list[tuple[int, int]],
+        stats: SearchStats,
+        t0: float,
+    ) -> tuple[list[tuple[int, int]], SearchStats]:
+        """Above the v0.1.0 cap, keep the engine path unless opt_einsum greedy is strictly cheaper."""
+        assert _opt_einsum is not None
+        g_ssa = _linear_to_ssa(len(terms), _opt_einsum.paths.greedy(terms, out, dict(size_dict)))
+        e_cost = _ssa_exact_cost(terms, out, size_dict, ssa)
+        g_cost = _ssa_exact_cost(terms, out, size_dict, g_ssa)
+        if g_cost >= e_cost:
+            return ssa, SearchStats(
+                backend=stats.backend,
+                restarts=stats.restarts,
+                reconf_swaps=stats.reconf_swaps,
+                wall_ms=(time.perf_counter() - t0) * 1000.0,
+                memory_limited=stats.memory_limited,
+                log10_flops=stats.log10_flops,
+                log2_peak=stats.log2_peak,
+            )
+        return g_ssa, SearchStats(
+            backend=stats.backend,
+            restarts=stats.restarts,
+            reconf_swaps=stats.reconf_swaps,
+            wall_ms=(time.perf_counter() - t0) * 1000.0,
+            memory_limited=stats.memory_limited,
+            log10_flops=math.log10(max(1, g_cost[0])),
+            log2_peak=math.log2(max(1, g_cost[1])),
+            greedy_guard=True,
+        )
 
     def __call__(
         self,
@@ -465,7 +573,20 @@ class Optimizer(_BaseOptimizer):
             )
             return path
 
-        ssa_path, stats = self.search_ssa(terms, out, size_dict)
+        try:
+            ssa_path, stats = self.search_ssa(terms, out, size_dict)
+        except EngineCapacityError as exc:
+            path, restarts = self._fallback_oversized(
+                terms, out, size_dict, limit, len(labels), reason=str(exc)
+            )
+            self.last_search = SearchStats(
+                backend="fallback_greedy",
+                restarts=restarts,
+                reconf_swaps=0,
+                wall_ms=(time.perf_counter() - t0) * 1000.0,
+                memory_limited=limit is not None,
+            )
+            return path
         path = ssa_to_linear(len(terms), ssa_path)
         limited = False
 
@@ -492,6 +613,7 @@ class Optimizer(_BaseOptimizer):
             memory_limited=limited,
             log10_flops=stats.log10_flops,
             log2_peak=stats.log2_peak,
+            greedy_guard=stats.greedy_guard,
         )
         return path
 
@@ -502,10 +624,14 @@ class Optimizer(_BaseOptimizer):
         size_dict: Mapping[Any, int],
         limit: int | None,
         n_labels: int,
+        reason: str | None = None,
     ) -> tuple[Path, int]:
-        warnings.warn(
+        detail = reason or (
             f"{len(terms)} tensors with {n_labels} indices exceed einpath's engine limits "
-            f"({MAX_TENSORS} tensors, {MAX_INDICES} indices); falling back to greedy search",
+            f"({MAX_TENSORS} tensors, {MAX_INDICES} indices)"
+        )
+        warnings.warn(
+            f"{detail}; falling back to greedy search",
             RuntimeWarning,
             stacklevel=3,
         )

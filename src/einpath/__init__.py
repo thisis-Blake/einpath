@@ -7,7 +7,7 @@ Licensed under the Apache License, Version 2.0.
 from einpath.cotengra_bridge import cotengra_reconfigure, to_cotengra_tree
 from einpath.optimizer import Optimizer, SearchStats, find_path
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "Optimizer",

@@ -183,6 +183,9 @@ def run_suite(
     _run("einpath_fast", lambda i, g: run_einpath_eval(g, mode="fast", variant="compact", seed=20261223 + i * 97, check_td=True))
     _run("einpath_balanced", lambda i, g: run_einpath_eval(g, mode="balanced", variant="compact", seed=20261223 + i * 97, check_td=True))
     _run("einpath_1shot_k8", lambda i, g: run_einpath_plus_k8(g, mode="1shot", variant="compact", subtree_size=8, seed=20261223 + i * 97, check_td=True))
+    # v0.2 opt-in rules with the six exact MinFill / min-degree features
+    _run("unified_1shot_k8", lambda i, g: run_einpath_plus_k8(g, mode="1shot", variant="unified", subtree_size=8, seed=20261223 + i * 97, check_td=True))
+    _run("linear30_1shot_k8", lambda i, g: run_einpath_plus_k8(g, mode="1shot", variant="linear30", subtree_size=8, seed=20261223 + i * 97, check_td=True))
 
     _run("linear_raw_1shot", lambda i, g: run_einpath_eval(g, mode="raw_1shot", variant="linear", seed=20261223 + i * 97, check_td=True))
     _run("linear_fast", lambda i, g: run_einpath_eval(g, mode="fast", variant="linear", seed=20261223 + i * 97, check_td=True))
@@ -207,6 +210,8 @@ def run_suite(
         ("einpath_1shot_k8", "ctg_hyper_2000ms"),
         ("einpath_1shot_k8", "minfill_k8"),
         ("minfill_k8", "ctg_hyper_2000ms"),
+        ("unified_1shot_k8", "minfill_k8"),
+        ("linear30_1shot_k8", "minfill_k8"),
     ]
     comparisons: dict[str, Any] = {}
     print(f"\n--- Paired Bootstrap Comparisons ({title}, 10k resamples) ---", flush=True)

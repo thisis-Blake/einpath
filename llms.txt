@@ -1,20 +1,20 @@
 # einpath
 
-> Fast zero-dependency C99 and pure-Python `einsum` tensor contraction path optimizer — drop-in for `opt_einsum`, NumPy, PyTorch, JAX, and `cotengra`.
+> Fast zero-dependency C99 and pure-Python `einsum` tensor contraction path optimizer: a drop-in for `opt_einsum`, NumPy, PyTorch, JAX, and `cotengra`. Version 0.2.0.
 
-Repo: https://github.com/thisis-blake/einpath
+Repo: https://github.com/thisis-Blake/einpath
 License: Apache-2.0
 
 ## Install
 
 ```bash
-pip install "git+https://github.com/thisis-blake/einpath.git"
+pip install "git+https://github.com/thisis-Blake/einpath.git"
 # Optional extras:
-pip install "einpath[opt-einsum] @ git+https://github.com/thisis-blake/einpath.git"
-pip install "einpath[cotengra] @ git+https://github.com/thisis-blake/einpath.git"
+pip install "einpath[opt-einsum] @ git+https://github.com/thisis-Blake/einpath.git"
+pip install "einpath[cotengra] @ git+https://github.com/thisis-Blake/einpath.git"
 ```
 
-Zero runtime dependencies. Builds its C99 shared library automatically when a C compiler is available, or falls back transparently to a bit-exact pure-Python backend (`backend="python"`).
+Zero runtime dependencies. Builds its C99 shared library automatically when a C compiler is available, or falls back transparently to a pure-Python backend (`backend="python"`) that matches the C engine bit for bit on Python 3.11+ (on 3.10 it can differ in the last bit on about 0.1% of inputs).
 
 ## Quick API
 
@@ -59,7 +59,7 @@ Pass to `einpath.Optimizer(...)`, `einpath.find_path(...)`, `einpath.to_cotengra
 - `mode="fast"`: 50 ms multi-start search + `k=7` DP polish on top-4 diverse trees.
 - `mode="balanced"`: 250 ms multi-start search + `k=7` DP polish on top-4 diverse trees.
 - `time_budget_ms`: custom multi-start time budget in milliseconds.
-- `variant`: `"compact"` *(default)*, `"primary"`, or `"linear"` (24-feature linear weights).
+- `variant`: `"compact"` *(default)*, `"primary"`, or `"linear"` (24-feature linear weights). Since v0.2 there are two opt-in rules with six exact MinFill / min-degree features: `"unified"` (evolved nonlinear rule) and `"linear30"` (30-feature linear weights; accepts custom `weights`). They cost about 1.2–2.3× the `compact` time at standard sizes and can take minutes on networks with thousands of tensors.
 - `polish_k`: override local exact DP subtree size (`0` to `7`).
 - `backend`: `"auto"` *(default)*, `"c"`, or `"python"`.
 - `path_format` (`find_path` only): `"linear"` *(default)* or `"ssa"`.
@@ -67,4 +67,7 @@ Pass to `einpath.Optimizer(...)`, `einpath.find_path(...)`, `einpath.to_cotengra
 ## When to Use `einpath` (and When Not To)
 
 - **Best fit:** 20–500-tensor networks (quantum circuits like Sycamore-53, PEPS/Ising lattices, factorized ML layers, sparse hypergraphs) when `opt_einsum` greedy/auto is too costly or `cotengra` is too slow at 1–250 ms, or as a ~7 ms initializer before `cotengra` `subtree_reconfigure(k=8)` + `SliceFinder`.
-- **Use something else for:** uniform `d=2` graph treewidth (PACE 2017) or `#SAT` primal graphs where `MinFill + k=8` wins on average; multi-second unsliced searches (`2–10 s+`) where full `cotengra` wins unless seeded by `einpath`; networks exceeding 2,048 tensors or 2,048 indices (C99 cap, falls back to greedy with a warning).
+- **Graph-like `d=2` workloads (PACE 2017 treewidth, `#SAT` primal graphs):** with the default `compact` rule, `MinFill + k=8` is better on average. The opt-in `variant="unified"` or `"linear30"` plus `cotengra` `k=8` beats `MinFill + k=8` on PACE (mean log10 FLOPs 6.249 and 6.279 vs 6.446; p = 0.015 and 0.028) and ties it on `#SAT` (6.796 and 6.791 vs 6.828).
+- **Sliced circuits:** keep `compact`. At a `2^28` memory target the opt-in rules give worse sliced trees on Sycamore-53 (`SliceFinder` 20.279 and 20.835 vs 19.465 log10 FLOPs).
+- **Use something else for:** multi-second unsliced searches (`2–10 s+`) where full `cotengra` wins unless seeded by `einpath`; networks above 16,384 tensors or 32,768 indices (the C99 limits since v0.2; einpath falls back to greedy with a `RuntimeWarning`).
+- **Large networks (above 2,048 tensors or indices):** when `opt_einsum` is installed, einpath also computes the greedy path and keeps whichever needs fewer FLOPs (`SearchStats.greedy_guard`). Greedy won on the 50×50 and 16×16×16 lattices I tested; einpath's own path won on a 91×91 lattice, on 6,000- and 12,000-tensor hypergraphs, and on a 16,384-tensor tree with loops.
