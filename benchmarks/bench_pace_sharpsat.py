@@ -183,8 +183,7 @@ def run_suite(
     _run("einpath_fast", lambda i, g: run_einpath_eval(g, mode="fast", variant="compact", seed=20261223 + i * 97, check_td=True))
     _run("einpath_balanced", lambda i, g: run_einpath_eval(g, mode="balanced", variant="compact", seed=20261223 + i * 97, check_td=True))
     _run("einpath_1shot_k8", lambda i, g: run_einpath_plus_k8(g, mode="1shot", variant="compact", subtree_size=8, seed=20261223 + i * 97, check_td=True))
-    # v0.2 opt-in rules with the six exact MinFill / min-degree features
-    _run("unified_1shot_k8", lambda i, g: run_einpath_plus_k8(g, mode="1shot", variant="unified", subtree_size=8, seed=20261223 + i * 97, check_td=True))
+    # v0.2 opt-in, experimental rule with the six exact MinFill / min-degree features
     _run("linear30_1shot_k8", lambda i, g: run_einpath_plus_k8(g, mode="1shot", variant="linear30", subtree_size=8, seed=20261223 + i * 97, check_td=True))
 
     _run("linear_raw_1shot", lambda i, g: run_einpath_eval(g, mode="raw_1shot", variant="linear", seed=20261223 + i * 97, check_td=True))
@@ -198,25 +197,26 @@ def run_suite(
     _run("ctg_hyper_250ms", lambda _i, g: run_ctg_eval(g, methods=["greedy", "kahypar", "labels"], max_repeats=10_000, max_time_s=0.25, reconf_subtree_size=6, check_td=True))
     _run("ctg_hyper_2000ms", lambda _i, g: run_ctg_eval(g, methods=["greedy", "kahypar", "labels"], max_repeats=10_000, max_time_s=2.0, reconf_subtree_size=8, check_td=True))
 
+    # Each pair carries a fixed bootstrap seed slot, so adding or removing a pair
+    # never changes the p-values reported for the others.
     pairs = [
-        ("einpath_1shot", "oe_greedy"),
-        ("einpath_raw_1shot", "linear_raw_1shot"),
-        ("einpath_fast", "linear_fast"),
-        ("einpath_balanced", "linear_balanced"),
-        ("einpath_balanced", "ctg_hyper_250ms"),
-        ("einpath_balanced", "ctg_hyper_2000ms"),
-        ("einpath_1shot_k8", "oe_greedy_k8"),
-        ("einpath_1shot_k8", "ctg_hyper_250ms"),
-        ("einpath_1shot_k8", "ctg_hyper_2000ms"),
-        ("einpath_1shot_k8", "minfill_k8"),
-        ("minfill_k8", "ctg_hyper_2000ms"),
-        ("unified_1shot_k8", "minfill_k8"),
-        ("linear30_1shot_k8", "minfill_k8"),
+        (0, "einpath_1shot", "oe_greedy"),
+        (1, "einpath_raw_1shot", "linear_raw_1shot"),
+        (2, "einpath_fast", "linear_fast"),
+        (3, "einpath_balanced", "linear_balanced"),
+        (4, "einpath_balanced", "ctg_hyper_250ms"),
+        (5, "einpath_balanced", "ctg_hyper_2000ms"),
+        (6, "einpath_1shot_k8", "oe_greedy_k8"),
+        (7, "einpath_1shot_k8", "ctg_hyper_250ms"),
+        (8, "einpath_1shot_k8", "ctg_hyper_2000ms"),
+        (9, "einpath_1shot_k8", "minfill_k8"),
+        (10, "minfill_k8", "ctg_hyper_2000ms"),
+        (12, "linear30_1shot_k8", "minfill_k8"),
     ]
     comparisons: dict[str, Any] = {}
     print(f"\n--- Paired Bootstrap Comparisons ({title}, 10k resamples) ---", flush=True)
-    for idx, (ca, cb) in enumerate(pairs):
-        comp = paired_compare(methods[ca], methods[cb], seed=20261223 + idx * 31)
+    for slot, ca, cb in pairs:
+        comp = paired_compare(methods[ca], methods[cb], seed=20261223 + slot * 31)
         comparisons[f"{ca}_vs_{cb}"] = comp
         print(
             f"  {ca:18s} vs {cb:18s} | {comp['geom_speedup']:6.2f}x "

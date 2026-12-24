@@ -15,15 +15,19 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from einpath._engine import (
+    EINPATH_ERR_WORK_LIMIT,
+    ERROR_NAMES,
+    MAX_ADJ_PAIRS,
+    MAX_PAIR_INCIDENCE,
+    MAX_WORK_ESTIMATE,
     MODE_MULTISTART,
     MODE_SINGLE,
     RULE_COMPACT,
     RULE_LINEAR_X,
     RULE_PRIMARY,
-    RULE_UNIFIED,
     RULE_WEIGHT_COUNTS,
+    EngineCapacityError,
 )
-from einpath._rules import unified_terms
 
 LOG10_2 = 0.30102999566398119521
 TOP_K_RESTARTS = 4
@@ -146,8 +150,6 @@ def _precompute_rule_terms(
             - (1.88028 * feat[11]) * (1.054329 + 0.222533 * feat[19])
         )
         return base, spatial, g
-    if rule_id == RULE_UNIFIED:
-        return unified_terms(feat)
     assert weights is not None
     s = weights[0] * feat[0]
     for k in range(1, 22):
@@ -176,11 +178,39 @@ def _eval_live_score(
         s = c0 - (0.617531 * (1.291816 - 0.690904 * prog_frac)) * c1
         s += 0.4 * (pk if pk > -0.5 else -0.5)
         return s + (0.2 * (pk if pk > 0.0 else 0.0)) * c2
-    if rule_id == RULE_UNIFIED:
-        s = c0 + c1 * prog_frac
-        return s + c2 * (pk if pk > 0.0 else 0.0)
     assert weights is not None
     return (c0 + weights[22] * pk) + weights[23] * prog_frac
+
+
+_WORK_LIMIT_MESSAGE = f"einpath Python engine failed: {ERROR_NAMES[EINPATH_ERR_WORK_LIMIT]}"
+
+
+def guard_work_estimate(n: int, m: int, nbrs: Sequence[Sequence[int]]) -> int:
+    """Rollout work estimate of the engines' work guard (``guard_work_estimate`` in the C99 engine).
+
+    ``nbrs[u]`` lists the distinct tensors that share an index with tensor ``u``. The C99 engine
+    computes the same integer in 64-bit arithmetic, which cannot overflow at the engine limits.
+    """
+    nw = max(1, (m + 63) >> 6)
+    ntw = max(1, (n + 63) >> 6)
+    look = sum(len(row) ** 3 for row in nbrs)
+    pairs = sum(len(row) for row in nbrs) // 2
+    seen = [False] * n
+    comp = 0
+    for s in range(n):
+        if seen[s]:
+            continue
+        comp += 1
+        seen[s] = True
+        stack = [s]
+        while stack:
+            u = stack.pop()
+            for v in nbrs[u]:
+                if not seen[v]:
+                    seen[v] = True
+                    stack.append(v)
+    outer = comp * (comp - 1) * (comp - 2) // 6 if comp >= 3 else 0
+    return look * max(1, nw // 8) + n * pairs + outer * (8 * nw + 2 * ntw + 64)
 
 
 class _PrecompGraph:
@@ -255,6 +285,10 @@ class _PrecompGraph:
                 n_hyper += 1
         self.ctx_uniform_hyper = float(n_hyper) / float(n_inner) if (uniform and n_inner > 0) else 0.0
 
+        # Work guard, step 1 (the same ceilings and integers as the C99 engine)
+        if sum(d * (d - 1) // 2 for d in init_deg if d >= 2) > MAX_PAIR_INCIDENCE:
+            raise EngineCapacityError(_WORK_LIMIT_MESSAGE)
+
         adj_w: list[dict[int, float]] = [{} for _ in range(n)]
         for e in range(m):
             d = init_deg[e]
@@ -288,6 +322,12 @@ class _PrecompGraph:
                     init_adj[u] |= 1 << v
                     init_adj[v] |= 1 << u
         self.init_adj = init_adj
+
+        # Work guard, steps 2 and 3: adjacent pairs and the rollout work estimate
+        if sum(len(row) for row in nbr_list) // 2 > MAX_ADJ_PAIRS:
+            raise EngineCapacityError(_WORK_LIMIT_MESSAGE)
+        if guard_work_estimate(n, m, nbr_list) > MAX_WORK_ESTIMATE:
+            raise EngineCapacityError(_WORK_LIMIT_MESSAGE)
 
         # 1. Double-BFS peripheral eccentricity & diameter sweep coordinate
         start = 0
@@ -779,9 +819,9 @@ def run_python_engine(
         need_w = RULE_WEIGHT_COUNTS[rule_id]
         if weights is None or len(weights) != need_w:
             raise ValueError(f"rule {rule_id} requires exactly {need_w} weights")
-    elif rule_id not in (RULE_COMPACT, RULE_PRIMARY, RULE_UNIFIED):
+    elif rule_id not in (RULE_COMPACT, RULE_PRIMARY):
         raise ValueError(f"unknown rule id {rule_id}")
-    ext = rule_id in (RULE_UNIFIED, RULE_LINEAR_X)
+    ext = rule_id == RULE_LINEAR_X
 
     pg = _PrecompGraph(n_tensors, n_indices, tensor_ptr, tensor_idx, idx_log2, idx_is_output)
     n = pg.n
@@ -1358,4 +1398,4 @@ def run_python_engine(
     return win_ssa, out
 
 
-__all__ = ["FallbackOut", "run_python_engine"]
+__all__ = ["FallbackOut", "guard_work_estimate", "run_python_engine"]

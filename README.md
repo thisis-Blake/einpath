@@ -2,15 +2,17 @@
 
 `einpath` is a fast C99 and pure-Python `einsum` tensor contraction path optimizer. I built it as a zero-dependency drop-in optimizer for `opt_einsum` (and NumPy, PyTorch, and JAX via `opt_einsum` or `einsum_path`), a standalone path finder, and a fast millisecond initializer for `cotengra`'s subtree reconfiguration and slicing.
 
-The contraction order changes only the FLOPs and intermediate memory required to evaluate an einsum expression. The mathematical output is identical to any other contraction path.
+The contraction order changes only the FLOPs and intermediate memory required to evaluate an einsum expression. In exact arithmetic every contraction path gives the same result; in floating point, different orders round differently, so results can differ in the last bits.
 
 ## What's new in 0.2.0
 
-- **Much larger networks.** The C99 engine now handles up to 16,384 tensors and 32,768 indices, up from 2,048 of each in v0.1.0. Bitsets are allocated per graph, so memory follows the actual network instead of a fixed maximum. Above the new limits einpath still falls back to greedy with a `RuntimeWarning`. Malformed input (an out-of-range or negative index, broken offsets, a NaN or invalid dimension) is now rejected instead of being silently truncated.
-- **The same paths as v0.1.0, a bit faster.** On the standard benchmark graphs every path and every reported number matches v0.1.0 bit for bit (1,008 of 1,008 comparisons over 126 graphs and 8 configurations). The default `compact` rule got faster: its `1shot` time is 0.85× v0.1.0's on Sycamore-53 and 0.94× on Fresh-50, and no suite got slower.
-- **Two opt-in rules for graph-like workloads.** `variant="unified"` and `variant="linear30"` add six exact MinFill / min-degree features. With `cotengra` `k=8`, `unified` reaches a mean of 6.249 log10 FLOPs on PACE 2017 against 6.446 for `MinFill` + `k=8` (p = 0.015, better on 19 of 26 graphs), and `linear30` reaches 6.279 (p = 0.028). On `#SAT` both tie `MinFill` + `k=8` (6.796 and 6.791 vs 6.828, not significant).
-- **`compact` stays the default.** The new rules give worse trees once Sycamore-style circuits are sliced: at a `2^28` memory target the sliced contraction costs about 7× more FLOPs with `unified`, and more with `linear30`. Their `1shot` also takes about 1.2–2.3× the `compact` time at standard sizes (about 14 ms vs 6 ms on Sycamore-53), and on networks with thousands of tensors it can take minutes instead of seconds.
-- **Greedy guard for large networks.** Above 2,048 tensors or indices (and when `opt_einsum` is installed), einpath also computes `opt_einsum`'s greedy path and keeps whichever needs fewer FLOPs. `SearchStats.greedy_guard` tells you when greedy won. Below 2,048 nothing changes.
+- **Much larger networks.** The C99 engine now handles up to 16,384 tensors and 32,768 indices, up from 2,048 of each in v0.1.0. Bitsets are allocated per graph, so memory follows the actual network instead of a fixed maximum. Malformed input (an out-of-range or negative index, broken offsets, a NaN or invalid dimension) is now rejected instead of being silently truncated.
+- **Planning large networks now takes seconds.** Above 2,048 tensors or indices v0.1.0 returned a greedy path straight away; v0.2 runs the C engine there. On my test machine that takes 1.35 s against 0.14 s for greedy on a 6,000-tensor hypergraph, and 3.25 s against 0.78 s on a 16×16×16 lattice. At the limits it takes longer: about 7 s for a 16,384-tensor tree with loops and about 20 s for a 128×128 periodic lattice (16,384 tensors and exactly 32,768 indices), with peak memory under 400 MB.
+- **Greedy guard for large networks.** Above 2,048 tensors or indices einpath also computes the plain greedy path and keeps whichever needs fewer exact FLOPs. `SearchStats.greedy_guard` tells you when greedy won. Below 2,048 nothing changes.
+- **Work guard and fallbacks.** Before it allocates anything large, the engine estimates the work of the search. A hyperedge shared by thousands of tensors, a tensor that touches thousands of others, or thousands of disconnected pieces are rejected in milliseconds, and so are networks beyond the limits. These cases, and an engine allocation failure, get the greedy path with a `RuntimeWarning`. The greedy path comes from einpath's own copy of `opt_einsum`'s greedy, which returns the same path, so `Optimizer`, `find_path` and the `cotengra` bridge behave the same with or without `opt_einsum` installed.
+- **The same paths as v0.1.0, a bit faster.** On the standard benchmark graphs every path and every reported number matches v0.1.0 bit for bit: 1,008 of 1,008 engine comparisons over 126 graphs and 8 configurations, and 1,260 of 1,260 `Optimizer` results (SSA and linear paths, 10 configurations, C and Python backends). The default `compact` rule got faster: its `1shot` time is 0.85× v0.1.0's on Sycamore-53 and 0.94× on Fresh-50, and no suite got slower.
+- **One opt-in, experimental rule for graph-like workloads.** `variant="linear30"` adds six exact MinFill / min-degree features to the 24 of the linear rule. With `cotengra` `k=8` it reaches a mean of 6.279 log10 FLOPs on PACE 2017 against 6.446 for `MinFill` + `k=8`, better on 19 of 26 graphs (paired bootstrap p = 0.028 uncorrected, about 0.11 after a Bonferroni correction for the four headline comparisons I ran). On `#SAT` there is no statistically significant difference (6.791 vs 6.828, p = 0.48). I picked `linear30` after seeing these results, so treat the gain as provisional.
+- **`compact` stays the default; read this before using `linear30`.** On sliced circuits it is much worse: at a `2^28` memory target on Sycamore-53 the sliced contraction costs about 23× more FLOPs than with `compact` using `SliceFinder`, and about 98× more with `slice_and_reconfigure`. On large regular lattices it can be very slow: one pass on the 4,096-tensor 16×16×16 lattice took 179 s against 1.8 s for `compact`. Use `compact` for sliced circuits and for large or regular lattices. At standard sizes its `1shot` takes 1.25× (Fresh-50) to 2.29× (Sycamore-53) the `compact` time on average, timed on one pinned core (PACE 2017 1.70×, `#SAT` 1.99×; single graphs 0.93× to 3.2×).
 
 The full list is in [CHANGELOG.md](CHANGELOG.md).
 
@@ -49,13 +51,13 @@ tree = einpath.cotengra_reconfigure(inputs, output, sizes, subtree_size=8)
 ## Installation
 
 ```bash
-pip install "git+https://github.com/thisis-Blake/einpath.git"
+pip install "git+https://github.com/thisis-Blake/einpath.git@v0.2.0"
 # Optional integrations:
-pip install "einpath[opt-einsum] @ git+https://github.com/thisis-Blake/einpath.git"
-pip install "einpath[cotengra] @ git+https://github.com/thisis-Blake/einpath.git"
+pip install "einpath[opt-einsum] @ git+https://github.com/thisis-Blake/einpath.git@v0.2.0"
+pip install "einpath[cotengra] @ git+https://github.com/thisis-Blake/einpath.git@v0.2.0"
 ```
 
-`einpath` has **zero runtime dependencies**. When installed with a C compiler present, it builds its C99 shared library (`einpath_engine.c`) automatically (or compiles once into your user cache directory on first import); if no C compiler is present, it falls back transparently to a pure-Python engine (`backend="python"`). On Python 3.11 and newer the pure-Python engine matches the C engine bit for bit. Python 3.10 lacks `math.exp2`, so there the fallback can differ in the last bit on about 0.1% of inputs, which can flip a rare near-tie between two pairs.
+`einpath` has **zero runtime dependencies**. When installed with a C compiler present, it builds its C99 shared library (`einpath_engine.c`) automatically (or compiles once into your user cache directory on first import); if no C compiler is present, it falls back transparently to a pure-Python engine (`backend="python"`). On the Python versions I tested (3.12 and 3.14) the pure-Python engine matched the C engine bit for bit on every test graph; it relies on `math.exp2`, which Python 3.11 added. Python 3.10 lacks `math.exp2`, so there the fallback can differ in the last bit on about 0.1% of inputs, which can flip a rare near-tie between two pairs.
 
 ## Modes and API
 
@@ -69,12 +71,19 @@ pip install "einpath[cotengra] @ git+https://github.com/thisis-Blake/einpath.git
 Additional options on `einpath.Optimizer` and `einpath.find_path`:
 
 - `time_budget_ms`: custom multi-start budget in milliseconds (e.g., `Optimizer(time_budget_ms=100)`).
-- `variant`: `"compact"` (default, a 10-line nonlinear rule), `"primary"` (a richer nonlinear rule), or `"linear"` (a 24-feature linear rule for custom `weights` or ablations). Since v0.2 there are two opt-in rules: `"unified"` (an evolved 11-line nonlinear rule) and `"linear30"` (a 30-feature CMA-ES linear rule that also accepts custom `weights`). Use them for graph-like `d=2` workloads such as PACE 2017 and `#SAT`, or for unsliced circuit contraction. Keep `compact` when you will slice the result or when the network has thousands of tensors.
+- `variant`: `"compact"` (default, a 10-line nonlinear rule), `"primary"` (a richer nonlinear rule), or `"linear"` (a 24-feature linear rule for custom `weights` or ablations). Since v0.2 there is one opt-in, experimental rule, `"linear30"` (a 30-feature CMA-ES linear rule that also accepts custom `weights`), for graph-like `d=2` workloads such as PACE 2017 and `#SAT`. Keep `compact` when you will slice the result or when the network is a large or regular lattice: there `linear30` gives about 23× (`SliceFinder`) to 98× (`slice_and_reconfigure`) more FLOPs after slicing Sycamore-53, and took 179 s against 1.8 s for one pass on a 4,096-tensor 3D lattice.
 - `polish_k`: override local exact DP subtree size (`0` to `7`).
 - `backend`: `"auto"` (default), `"c"`, or `"python"`.
 - `path_format` (on `find_path`): `"linear"` (default, `opt_einsum`/`numpy`/`cotengra` pop-index format) or `"ssa"` (static-single-assignment node IDs).
 
-`Optimizer` instances hold no contraction-specific mutable state beyond `last_search`, so a single instance can be reused across expressions and shared safely across threads.
+Path finding keeps no state between calls, so one `Optimizer` can be reused across expressions and threads. `last_search` is overwritten by every call, though: if you read `last_search`, use one `Optimizer` per thread.
+
+### Large networks and fallbacks
+
+- **Above 2,048 tensors or indices** the engine path is compared with the plain greedy path and the cheaper one (in exact FLOPs) is returned. Planning takes seconds there, not milliseconds: up to about 20 s at the limits.
+- **Beyond 16,384 tensors or 32,768 indices**, for graphs the work guard rejects, and if the engine cannot allocate memory, einpath returns the greedy path with a `RuntimeWarning` that names the reason. `SearchStats.backend` is then `"fallback_greedy"`.
+- **The greedy path** is einpath's built-in copy of `opt_einsum`'s default greedy (and, with `memory_limit` up to 512 tensors, of its memory-limited greedy), so the result is the same with or without `opt_einsum` installed. Above 512 tensors a memory-limited fallback trims the plain greedy path to the limit instead: the memory-limited greedy's cost grows with the cube of the network size, and `opt_einsum`'s own version fails with a recursion error above about 1,000 tensors. Like `opt_einsum`'s, the greedy search slows down sharply when one index is shared by thousands of tensors or one tensor has thousands of legs.
+- **All entry points behave the same:** `Optimizer`, `Optimizer.search_ssa`, `find_path` in both path formats, and the `cotengra` bridge.
 
 ## How it works (and an honest ablation)
 
@@ -95,7 +104,7 @@ To test how much of the gain comes from the 24-feature C99 architecture versus t
 
 Bottom line: **roughly 80%–90% of the raw gain over standard greedy comes from the fast 24-feature C99 wavefront/lookahead/peak-RAM architecture itself**. The 10-line nonlinear formula adds a genuine zero-shot out-of-distribution lift on quantum circuits (`7.66×` raw 1-shot, `5.61×` FLOPs and `16×` lower peak RAM after `k=8` on Sycamore-53), `#SAT` (`1.28×` multi-start), and peak-memory discipline (`-1.01` log2 peak, `2.0×` less RAM on my earlier 20-network held-out suite), while tying or slightly trailing the linear weights on uniform `d=2` graph treewidth.
 
-For v0.2 I added six exact features that the classic elimination heuristics use: the MinFill fill-in count and its fraction, whether a merge is simplicial, the smallest weighted elimination clique (the min-degree quantity), a neighbour-size delta, and a hyperedge-context feature. The C engine keeps them up to date incrementally after every merge. I ran the same experiment again on all 30 features, with an evolved nonlinear rule (`unified`) and a CMA-ES linear control (`linear30`) at the same 18,000-evaluation budget and on new synthetic training graphs only. In `1shot` the linear control did as well as the evolved formula or slightly better on PACE (6.323 vs 6.335), `#SAT` (6.839 vs 6.850) and Sycamore-53 (15.31 vs 16.00), and the evolved formula was slightly ahead on Fresh-50 (7.618 vs 7.650, not significant). So essentially all of the v0.2 gain comes from the new features, not from the nonlinear form. I ship both rules as opt-in variants.
+For v0.2 I added six exact features that the classic elimination heuristics use: the MinFill fill-in count and its fraction, whether a merge is simplicial, the smallest weighted elimination clique (the min-degree quantity), a neighbour-size delta, and a hyperedge-context feature. The C engine keeps them up to date incrementally after every merge. I fitted a CMA-ES linear rule on all 30 features (`linear30`) with the same 18,000-evaluation budget, on new synthetic training graphs only. Twelve of those 24 training graphs were synthetic PACE- and `#SAT`-style encodings, so the training set resembles those two suites more than it resembles circuits. An evolved nonlinear rule on the same 30 features did no better in `1shot` on PACE (6.335 vs 6.323), `#SAT` (6.850 vs 6.839) or Sycamore-53 (16.00 vs 15.31), and was only slightly ahead on Fresh-50 (7.618 vs 7.650, not significant), so I ship only the linear rule. These are observational comparisons on fixed suites; they do not prove that the new features cause the gain.
 
 ## Benchmarks
 
@@ -136,7 +145,7 @@ On the 10 small random graphs (24–36 tensors), where unpolished 1-shot rules c
 
 With interleaved `slice_and_reconfigure` at `2^28`, `einpath` (`1shot`) + `cotengra` `k=8` reaches **17.637** mean `log10(FLOPs)` (`m=20`: `25.958`) versus `19.443` (`m=20`: `31.911`) for 2-second `cotengra`.
 
-The v0.2 opt-in rules help here only while the circuit stays unsliced: `1shot` gives 16.003 (`unified`) and 15.307 (`linear30`) against 18.024 for `compact`. After `SliceFinder` at `2^28` they give 20.279 and 20.835 against 19.465 for `compact`, so keep `compact` for circuits you plan to slice.
+The opt-in `linear30` rule helps here only while the circuit stays unsliced: `1shot` gives 15.307 against 18.024 for `compact`. After slicing at `2^28` it is much worse: 20.835 against 19.465 with `SliceFinder` (about 23× more FLOPs) and 19.829 against 17.837 with `slice_and_reconfigure` (about 98× more; that function takes no seed, and a second run gave about 120×). Keep `compact` for circuits you plan to slice.
 
 ### 3. PACE 2017 Treewidth (`n=26`) & `#SAT` / Model Counting (`n=24`)
 
@@ -149,9 +158,9 @@ The v0.2 opt-in rules help here only while the circuit stays unsliced: `1shot` g
 | `cotengra` HyperOpt 250 ms | 7.667 | 21.85 | 683.7 | 7.959 | 22.29 | 560.7 |
 | `cotengra` HyperOpt 2000 ms | 6.999 | 19.46 | 2,196.3 | 7.013 | 19.21 | 2,168.5 |
 | `MinFill` + `cotengra` `k=8` | 6.446 | 18.23 | 228.8 | 6.828 | 18.54 | 191.1 |
-| **`einpath` `variant="unified"` `1shot` + `cotengra` `k=8`** *(v0.2, opt-in)* | **6.249** | **17.31** | 249.2 | **6.796** | **18.50** | 274.8 |
+| **`einpath` `variant="linear30"` `1shot` + `cotengra` `k=8`** *(v0.2, opt-in, experimental)* | **6.279** | **17.00** | 209.7 | 6.791 | 18.46 | 290.8 |
 
-*The v0.2 row's times come from a separate, busier run; in that same run `MinFill` + `cotengra` `k=8` took 248.2 ms (PACE) and 205.0 ms (`#SAT`).*
+*The `linear30` row's times come from a separate, busier run; in that same run `MinFill` + `cotengra` `k=8` took 248.2 ms (PACE) and 205.0 ms (`#SAT`). On PACE the `linear30` row beats `MinFill` + `k=8` on 19 of 26 graphs (paired bootstrap p = 0.028, uncorrected); on `#SAT` the difference is not statistically significant (p = 0.48).*
 
 ## When to use `einpath`, and when to use something else
 
@@ -161,9 +170,9 @@ The v0.2 opt-in rules help here only while the circuit stays unsliced: `1shot` g
 - You already use `cotengra` and want a fast ~7 ms initializer (`einpath.cotengra_reconfigure`) that pairs with `cotengra`'s `k=8` reconfiguration and `SliceFinder` to reach 2-second-oracle quality in ~150–170 ms.
 
 **Use something else when:**
-- **Uniform `d=2` graph treewidth or `#SAT` primal graphs with the default rule:** with `compact`, classic `MinFill + k=8` is stronger on PACE 2017 (`6.45` vs `6.63` log10 FLOPs) and `#SAT` (`6.83` vs `6.89`). Since v0.2 you can close this gap with `variant="unified"` or `"linear30"` plus `cotengra` `k=8`: `6.25` and `6.28` on PACE (both beat `MinFill + k=8`), and `6.80` and `6.79` on `#SAT` (statistical ties).
+- **Uniform `d=2` graph treewidth or `#SAT` primal graphs with the default rule:** with `compact`, classic `MinFill + k=8` is stronger on PACE 2017 (`6.45` vs `6.63` log10 FLOPs) and `#SAT` (`6.83` vs `6.89`). Since v0.2 the experimental `variant="linear30"` plus `cotengra` `k=8` reaches `6.28` on PACE (better than `MinFill + k=8` on 19 of 26 graphs, p = 0.028 uncorrected) and `6.79` on `#SAT` (no statistically significant difference).
 - **Multi-second unsliced budgets on large general networks:** If you have 2–10+ seconds per network to search for an unsliced tree, `cotengra`'s full KaHyPar + reconfiguration portfolio wins unless you seed it with `einpath`.
-- **Very large regular lattices (thousands of tensors):** Since v0.2 the C99 engine runs up to 16,384 tensors and 32,768 indices; beyond that it falls back to greedy with a `RuntimeWarning`. On the 50×50 2D and 16×16×16 3D lattices I tested, the default rule's own path was worse than `opt_einsum`'s greedy, so above 2,048 tensors or indices einpath also computes the greedy path and keeps whichever needs fewer FLOPs (`SearchStats.greedy_guard` reports this). On a 91×91 lattice, on geometric hypergraphs with 6,000 and 12,000 tensors, and on a 16,384-tensor tree with loops, einpath's own path won.
+- **Very large regular lattices (thousands of tensors):** Since v0.2 the C99 engine runs up to 16,384 tensors and 32,768 indices; beyond that it falls back to greedy with a `RuntimeWarning`. On the 50×50 2D and 16×16×16 3D lattices I tested, the default rule's own path was worse than `opt_einsum`'s greedy, so above 2,048 tensors or indices einpath also computes the greedy path and keeps whichever needs fewer FLOPs (`SearchStats.greedy_guard` reports this). That costs planning time: 3.25 s against 0.78 s for plain greedy on the 16×16×16 lattice, where greedy's own path won anyway. On a 91×91 lattice, on geometric hypergraphs with 6,000 and 12,000 tensors, and on a 16,384-tensor tree with loops, einpath's own path won. Do not use `linear30` here: on the 16,384-tensor tree with loops it gave 58× more FLOPs than `compact` (also worse than greedy), and on the 16×16×16 lattice it found a much cheaper path but one pass took 179 s against 1.8 s for `compact`. On the 91×91 lattice one pass took about 110 s against about 2 s, and its path needed about 10^5 times more FLOPs.
 
 ## License
 

@@ -111,18 +111,6 @@ LINEAR_X_CONTROL_WEIGHTS: tuple[float, ...] = (
 )
 
 
-def _pdiv(a: float, b: float) -> float:
-    return a / b if b != 0.0 else 0.0
-
-
-def _max(a: float, b: float) -> float:
-    return a if a > b else b
-
-
-def _min(a: float, b: float) -> float:
-    return a if a < b else b
-
-
 def compact_score(feat: Sequence[float]) -> float:
     """Default 10-line nonlinear pair-scoring rule (lower score contracts earlier)."""
     topo = (
@@ -173,29 +161,6 @@ def linear_score(feat: Sequence[float], weights: Sequence[float] = LINEAR_CONTRO
     return total
 
 
-def unified_terms(feat: Sequence[float]) -> tuple[float, float, float]:
-    """Static terms ``(A, B, C)`` of the frozen v0.2 unified rule (bit-identical to the C99 engine)."""
-    a = (0.4412197753811562 * feat[8] + 0.15810294612325287 * feat[0] - 0.3449797382524849 * feat[1]
-        + 0.23780489889886589 * feat[12] + _pdiv(0.5707196528610232 * feat[14], 1.5231553547144425 + 0.167183810896842 * feat[1])
-        - _pdiv(4.013217886359267 * feat[4], feat[3]) - 1.3544213299245578 * (2.2747831467483284 * feat[11] + 0.46525874796578187 * feat[19] + 0.30082003900372073 * feat[21] - 0.36462195871805864 * feat[17])
-        + feat[29] * (0.5284599478970605 * feat[27]) + 0.1524884374399289 * feat[10]
-        - feat[29] * ((-0.2529038354498741) * feat[12]) + feat[29] * ((-0.4181587748199514) * feat[1])
-        - 1.8770810698307272 * feat[26] + feat[29] * (2.1342136154454314 * feat[25])
-        + _min(feat[26] + (-0.23646400466559103), _min(feat[24], feat[29])) * ((-0.10685798101603525) * feat[14])
-        - feat[29] * ((-0.050529273297537446) * feat[25]) + feat[29] * (0.08517161411435104 * feat[10]))
-    b = (0.6497624352391269 * (feat[20] + feat[20] - 0.5767961999037977 * feat[17])
-        - feat[29] * _min(feat[19], feat[29]))
-    c = (feat[11])
-    return a, b, c
-
-
-def unified_score(feat: Sequence[float]) -> float:
-    """v0.2 unified rule ``A + B * progress + C * relu(step_vs_peak)`` (lower contracts earlier)."""
-    a, b, c = unified_terms(feat)
-    s = a + b * feat[23]
-    return s + c * (feat[22] if feat[22] > 0.0 else 0.0)
-
-
 __all__ = [
     "FEATURE_NAMES",
     "LINEAR_CONTROL_WEIGHTS",
@@ -205,6 +170,4 @@ __all__ = [
     "compact_score",
     "linear_score",
     "primary_score",
-    "unified_score",
-    "unified_terms",
 ]

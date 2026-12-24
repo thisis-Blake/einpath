@@ -12,8 +12,8 @@
  *     hyperedge elimination and 1-hop lookahead, O(local_deg^2) per step)
  *   - Exact primal-graph elimination features (fill-in, simplicial merges, weighted
  *     min-degree elimination cliques) maintained incrementally inside the same cache
- *   - Frozen compact, primary, and unified (v0.2) nonlinear scoring rules plus
- *     arbitrary 24-weight and 30-weight linear rules
+ *   - Frozen compact and primary nonlinear scoring rules plus arbitrary 24-weight and
+ *     30-weight linear rules (the 30-weight rule also reads the primal-graph features)
  *   - Multi-start Gumbel-perturbed search with top-K=4 diverse post-DP tree selection
  *   - Exact k<=7 subset-DP local subtree reconfiguration with full SSA re-verification
  *
@@ -22,6 +22,13 @@
  * actual network instead of a compile-time maximum. Every allocation is checked; inputs
  * beyond EINPATH_MAX_TENSORS / EINPATH_MAX_INDICES or with malformed CSR data are rejected
  * with an error code instead of being truncated.
+ *
+ * Work guard: before the pair cache or any rollout state is allocated, the engine counts the
+ * tensor pairs that share an index and estimates the rollout work from the tensor adjacency
+ * (see guard_work_estimate below). A dense hyperedge, a hub tensor touching thousands of
+ * others, or thousands of disconnected pieces would otherwise cost gigabytes of pair cache or
+ * hours of lookahead work, so such graphs are rejected with EINPATH_ERR_WORK_LIMIT and the
+ * caller can fall back to a greedy path.
  */
 
 /* clock_gettime/CLOCK_MONOTONIC are POSIX, not ISO C99: request them explicitly so a plain
@@ -69,7 +76,7 @@ static inline int ctz32(uint32_t x) { return __builtin_ctz(x); }
 static inline int popcnt64(uint64_t x) { return __builtin_popcountll(x); }
 #endif
 
-#define EINPATH_ABI_VERSION   2
+#define EINPATH_ABI_VERSION   3
 #define EINPATH_MAX_TENSORS   16384
 #define EINPATH_MAX_INDICES   32768
 #define NUM_FEATURES_V1       24
@@ -80,13 +87,15 @@ static inline int popcnt64(uint64_t x) { return __builtin_popcountll(x); }
 #define RULE_COMPACT    0
 #define RULE_PRIMARY    1
 #define RULE_LINEAR     2
-#define RULE_UNIFIED    3
+/* Rule id 3 is reserved: it belonged to an experimental rule that was never released. */
 #define RULE_LINEAR_X   4
 
 #define MODE_SINGLE     0
 #define MODE_MULTISTART 1
 
 #define FLAG_NO_INCREMENTAL 1
+/* Testing aid: validate the graph and run the work guard, then stop (no path is written). */
+#define FLAG_GUARD_ONLY     2
 
 #define EINPATH_OK               0
 #define EINPATH_ERR_LIMITS       1
@@ -94,6 +103,15 @@ static inline int popcnt64(uint64_t x) { return __builtin_popcountll(x); }
 #define EINPATH_ERR_BAD_RULE     3
 #define EINPATH_ERR_OOM          4
 #define EINPATH_ERR_BAD_INPUT    5
+#define EINPATH_ERR_WORK_LIMIT   6
+
+/* Work guard ceilings (see the file header). The pair ceiling keeps the pair cache under about
+ * 60 MB. The work ceiling sits more than 8x above the largest estimate of any benchmark graph
+ * (about 2.1e9, a 12,000-tensor sparse hypergraph); the slowest graphs it still admits take
+ * roughly 20 to 30 seconds for one raw pass on a 2023 desktop CPU. */
+#define EINPATH_MAX_PAIR_INCIDENCE  (UINT64_C(1) << 26) /* sum over indices of C(deg, 2) */
+#define EINPATH_MAX_ADJ_PAIRS       (UINT64_C(1) << 20) /* distinct tensor pairs sharing an index */
+#define EINPATH_MAX_WORK_ESTIMATE   (UINT64_C(1) << 34) /* guard_work_estimate() */
 
 #define LOG10_2 (0.30102999566398119521)
 
@@ -169,11 +187,6 @@ static inline double log2_add(double a, double b) {
     if (d < -60.0) return a;
     return a + log2(1.0 + exp2(d));
 }
-
-/* Exact helpers for the v0.2 unified rule (protected division, max, min) */
-static inline double ep_pdiv(double a, double b) { return (b != 0.0) ? (a / b) : 0.0; }
-static inline double ep_max(double a, double b) { return (a > b) ? a : b; }
-static inline double ep_min(double a, double b) { return (a < b) ? a : b; }
 
 static inline double log2_add3(double a, double b, double c) {
     return log2_add(log2_add(a, b), c);
@@ -328,6 +341,48 @@ static int precomp_alloc(PrecompGraph *pg, int n, int m, int nw, int ntw) {
     return EINPATH_OK;
 }
 
+/* Rollout work estimate for the work guard, in units of roughly one 64-bit word operation.
+ *  - Lookahead: a tensor with d neighbours takes part in about d merges, and each merge
+ *    re-scores about d pairs whose 1-hop lookahead visits about d neighbours of up to nw words,
+ *    so the estimate is the sum over tensors of d^3 * max(1, nw / 8).
+ *  - Scanning: every step scores every cached pair, n * pairs.
+ *  - Outer products: with c disconnected pieces the last phase scores every pair of the c
+ *    remaining tensors at every step, C(c, 3) full feature evaluations of 8 * nw + 2 * ntw + 64.
+ * Every term fits comfortably in 64 bits at the engine limits. `queue` and `mark` are scratch
+ * arrays of n entries. The pure-Python engine computes the same integer. */
+static uint64_t guard_work_estimate(int n, int nw, int ntw, const int32_t *nbr_ptr,
+                                    const int32_t *nbr, int32_t *queue, int32_t *mark) {
+    uint64_t wf = (uint64_t)(nw / 8);
+    if (wf < 1) wf = 1;
+    uint64_t look = 0;
+    for (int u = 0; u < n; ++u) {
+        uint64_t d = (uint64_t)(nbr_ptr[u + 1] - nbr_ptr[u]);
+        look += d * d * d;
+    }
+    uint64_t pairs = (uint64_t)nbr_ptr[n] / 2;
+    uint64_t comp = 0;
+    for (int u = 0; u < n; ++u) mark[u] = 0;
+    for (int s = 0; s < n; ++s) {
+        if (mark[s]) continue;
+        comp++;
+        int qh = 0, qt = 0;
+        mark[s] = 1;
+        queue[qt++] = s;
+        while (qh < qt) {
+            int u = queue[qh++];
+            for (int k = nbr_ptr[u]; k < nbr_ptr[u + 1]; ++k) {
+                int v = nbr[k];
+                if (!mark[v]) {
+                    mark[v] = 1;
+                    queue[qt++] = v;
+                }
+            }
+        }
+    }
+    uint64_t outer = (comp >= 3) ? (comp * (comp - 1) * (comp - 2) / 6) : 0;
+    return look * wf + (uint64_t)n * pairs + outer * (uint64_t)(8 * nw + 2 * ntw + 64);
+}
+
 static int compute_static_features(const EinpathGraphC *g, PrecompGraph *pg) {
     int n = g->n_tensors;
     int m = g->n_indices;
@@ -381,6 +436,19 @@ static int compute_static_features(const EinpathGraphC *g, PrecompGraph *pg) {
             if (pg->init_deg[e] >= 3) n_hyper++;
         }
         pg->ctx_uniform_hyper = (uniform && n_inner > 0) ? ((double)n_hyper / (double)n_inner) : 0.0;
+    }
+
+    /* Work guard, step 1: building the tensor adjacency below costs about sum_e C(deg_e, 2). */
+    {
+        uint64_t pair_inc = 0;
+        for (int e = 0; e < m; ++e) {
+            uint64_t d = (uint64_t)pg->init_deg[e];
+            if (d >= 2) pair_inc += d * (d - 1) / 2;
+        }
+        if (pair_inc > EINPATH_MAX_PAIR_INCIDENCE) {
+            precomp_free(pg);
+            return EINPATH_ERR_WORK_LIMIT;
+        }
     }
 
     int rc = EINPATH_OK;
@@ -483,6 +551,9 @@ static int compute_static_features(const EinpathGraphC *g, PrecompGraph *pg) {
                 up_len++;
             }
         }
+        /* Work guard, step 2: the pair cache needs one entry per adjacent tensor pair, and that
+         * count never grows during a rollout, so this also bounds the cache for the whole run. */
+        if ((uint64_t)up_len > EINPATH_MAX_ADJ_PAIRS) { rc = EINPATH_ERR_WORK_LIMIT; goto cleanup; }
         if (up_len > (size_t)INT32_MAX / 2) { rc = EINPATH_ERR_LIMITS; goto cleanup; }
         up_ptr[u + 1] = (int32_t)up_len;
     }
@@ -531,6 +602,12 @@ static int compute_static_features(const EinpathGraphC *g, PrecompGraph *pg) {
             bs_set(adj_u, v);
             bs_set(bs_row(pg->init_adj, v, ntw), u);
         }
+    }
+
+    /* Work guard, step 3: estimated rollout work (dist_a and q are free scratch until the BFS) */
+    if (guard_work_estimate(n, nw, ntw, nbr_ptr, nbr, q, dist_a) > EINPATH_MAX_WORK_ESTIMATE) {
+        rc = EINPATH_ERR_WORK_LIMIT;
+        goto cleanup;
     }
 
     /* 1. Double-BFS peripheral eccentricity & diameter sweep coordinate */
@@ -1227,7 +1304,7 @@ static void emit_ssa_postorder(const ContractionTreeC *tr, TreeWork *tw, int32_t
  * ========================================================================= */
 
 static inline int rule_needs_ext(int rule_id) {
-    return rule_id == RULE_UNIFIED || rule_id == RULE_LINEAR_X;
+    return rule_id == RULE_LINEAR_X;
 }
 
 static inline void precompute_rule_terms(
@@ -1288,23 +1365,7 @@ static inline void precompute_rule_terms(
         *out_c0 = s;
         *out_c1 = 0.0;
         *out_c2 = 0.0;
-    } else if (rule_id == RULE_UNIFIED) {
-        /* v0.2 unified rule (fixed after a search on synthetic training graphs only):
-         * score = A + B * progress + C * relu(step_vs_peak). The Python fallback in _rules.py
-         * evaluates the same expression in the same order, so both backends agree bit for bit. */
-        *out_c0 = 0.4412197753811562 * feat[8] + 0.15810294612325287 * feat[0] - 0.3449797382524849 * feat[1]
-            + 0.23780489889886589 * feat[12] + ep_pdiv(0.5707196528610232 * feat[14], 1.5231553547144425 + 0.167183810896842 * feat[1])
-            - ep_pdiv(4.013217886359267 * feat[4], feat[3]) - 1.3544213299245578 * (2.2747831467483284 * feat[11] + 0.46525874796578187 * feat[19] + 0.30082003900372073 * feat[21] - 0.36462195871805864 * feat[17])
-            + feat[29] * (0.5284599478970605 * feat[27]) + 0.1524884374399289 * feat[10]
-            - feat[29] * ((-0.2529038354498741) * feat[12]) + feat[29] * ((-0.4181587748199514) * feat[1])
-            - 1.8770810698307272 * feat[26] + feat[29] * (2.1342136154454314 * feat[25])
-            + ep_min(feat[26] + (-0.23646400466559103), ep_min(feat[24], feat[29])) * ((-0.10685798101603525) * feat[14])
-            - feat[29] * ((-0.050529273297537446) * feat[25]) + feat[29] * (0.08517161411435104 * feat[10]);
-        *out_c1 = 0.6497624352391269 * (feat[20] + feat[20] - 0.5767961999037977 * feat[17])
-            - feat[29] * ep_min(feat[19], feat[29]);
-        *out_c2 = feat[11];
-    }
-    else {
+    } else {
         *out_c0 = 0.0;
         *out_c1 = 0.0;
         *out_c2 = 0.0;
@@ -1329,13 +1390,10 @@ static inline double eval_live_score(
         double s = c0 - (0.617531 * (1.291816 - 0.690904 * prog_frac)) * c1;
         s += 0.4 * (pk > -0.5 ? pk : -0.5);
         return s + (0.2 * (pk > 0.0 ? pk : 0.0)) * c2;
-    } else if (rule_id == RULE_LINEAR || rule_id == RULE_LINEAR_X) {
+    } else {
+        /* RULE_LINEAR and RULE_LINEAR_X (the only other ids einpath_eval accepts) */
         double s = c0 + weights[22] * pk;
         return s + weights[23] * prog_frac;
-    } else {
-        /* Unified template (RULE_UNIFIED): A + B * progress + C * relu(pk) */
-        double s = c0 + c1 * prog_frac;
-        return s + c2 * (pk > 0.0 ? pk : 0.0);
     }
 }
 
@@ -2624,8 +2682,8 @@ EINPATH_EXPORT int32_t einpath_eval(
         out->err_code = vrc;
         return vrc;
     }
-    int max_rule = RULE_LINEAR_X;
-    if (rule_id < RULE_COMPACT || rule_id > max_rule) {
+    if (rule_id != RULE_COMPACT && rule_id != RULE_PRIMARY && rule_id != RULE_LINEAR &&
+        rule_id != RULE_LINEAR_X) {
         out->err_code = EINPATH_ERR_BAD_RULE;
         return EINPATH_ERR_BAD_RULE;
     }
@@ -2650,7 +2708,7 @@ EINPATH_EXPORT int32_t einpath_eval(
     memset(&arena, 0, sizeof(arena));
 
     rc = compute_static_features(g, &pg);
-    if (rc != EINPATH_OK) goto done;
+    if (rc != EINPATH_OK || (flags & FLAG_GUARD_ONLY)) goto done;
     arena.n = n;
     arena.nw = pg.nw;
 

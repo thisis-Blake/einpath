@@ -1,4 +1,4 @@
-"""einpath v0.2 tests: lifted engine limits, input validation, greedy guard, new rule variants.
+"""einpath v0.2 tests: lifted engine limits, input validation, greedy guard, the linear30 rule.
 
 Copyright 2026 Blake Jacobs
 Licensed under the Apache License, Version 2.0.
@@ -13,6 +13,7 @@ import warnings
 import pytest
 
 from einpath import Optimizer
+from einpath import find_path as einpath_find_path
 from einpath._engine import (
     ABI_VERSION,
     FLAG_NO_INCREMENTAL,
@@ -22,7 +23,6 @@ from einpath._engine import (
     MODE_SINGLE,
     RULE_LINEAR,
     RULE_LINEAR_X,
-    RULE_UNIFIED,
     engine_limits,
     get_c_lib,
     run_c_engine,
@@ -78,7 +78,7 @@ def _encode(inputs, output, sd):
 
 @needs_c
 def test_engine_limits_and_abi() -> None:
-    assert ABI_VERSION == 2
+    assert ABI_VERSION == 3
     assert engine_limits() == (MAX_TENSORS, MAX_INDICES)
     lib = get_c_lib()
     mt, mi, nf = ctypes.c_int32(0), ctypes.c_int32(0), ctypes.c_int32(0)
@@ -125,12 +125,15 @@ def test_bad_input_is_rejected_not_truncated(bad: str) -> None:
         )
 
 
-def test_search_ssa_rejects_networks_beyond_limits() -> None:
+def test_search_ssa_falls_back_beyond_limits_like_call() -> None:
     half = MAX_INDICES // 2 + 20
     inputs = [(*(f"a{i}" for i in range(half)), "x"), (*(f"b{i}" for i in range(half)), "x"), ("x",)]
     sd = {ix: 2 for t in inputs for ix in t}
-    with pytest.raises(ValueError, match="exceed engine limits"):
-        Optimizer("1shot").search_ssa(inputs, (), sd)
+    opt = Optimizer("1shot")
+    with pytest.warns(RuntimeWarning, match="exceed einpath's engine limits"):
+        ssa, stats = opt.search_ssa(inputs, (), sd)
+    assert stats.backend == "fallback_greedy" and opt.last_search is stats
+    assert sorted(x for step in ssa for x in step) == list(range(2 * len(inputs) - 2))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -160,7 +163,7 @@ def test_greedy_guard_not_applied_at_standard_sizes() -> None:
 
 
 # ---------------------------------------------------------------------------------------------
-# New variants: unified (frozen v0.2 rule) and linear30 (30-feature CMA-ES control)
+# linear30 (opt-in, experimental 30-feature linear rule)
 # ---------------------------------------------------------------------------------------------
 
 
@@ -249,13 +252,13 @@ def _w30(seed: int) -> list[float]:
 
 @needs_c
 @pytest.mark.parametrize("case", PARITY, ids=[c[0] for c in PARITY])
-@pytest.mark.parametrize("rule", ["unified", "linear30_default", "linear30_random"])
+@pytest.mark.parametrize("rule", ["linear30_default", "linear30_random"])
 @pytest.mark.parametrize("mode", ["single_raw", "single_k5", "multistart"])
 def test_new_rules_c_python_and_incremental_parity(case, rule: str, mode: str) -> None:
     _, inputs, output, sd = case
     terms, labels, enc = _encode(inputs, output, sd)
-    rule_id = RULE_UNIFIED if rule == "unified" else RULE_LINEAR_X
-    weights = None if rule == "unified" else (list(LINEAR_X_CONTROL_WEIGHTS) if rule == "linear30_default" else _w30(7))
+    rule_id = RULE_LINEAR_X
+    weights = list(LINEAR_X_CONTROL_WEIGHTS) if rule == "linear30_default" else _w30(7)
     cfg = {
         "single_raw": dict(mode=MODE_SINGLE, max_restarts=1, reconf_k=0, reconf_sweeps=0),
         "single_k5": dict(mode=MODE_SINGLE, max_restarts=1, reconf_k=5, reconf_sweeps=2),
@@ -285,7 +288,7 @@ def test_linear30_with_zero_extended_weights_equals_linear24(case) -> None:
     assert o24.log10_flops == o30.log10_flops
 
 
-@pytest.mark.parametrize("variant", ["unified", "linear30"])
+@pytest.mark.parametrize("variant", ["linear30"])
 def test_new_variants_end_to_end(variant: str) -> None:
     inputs, sd = _lattice(5, 6, dim=3)
     for backend in (["c", "python"] if get_c_lib() is not None else ["python"]):
@@ -299,5 +302,21 @@ def test_weight_count_validation_per_variant() -> None:
         Optimizer(variant="linear30", weights=[0.0] * 24)
     with pytest.raises(ValueError, match="length 24"):
         Optimizer(variant="linear", weights=[0.0] * 30)
-    with pytest.raises(ValueError):
-        Optimizer(variant="unified", weights=[0.0] * 30)
+    with pytest.raises(ValueError, match="only be supplied"):
+        Optimizer(variant="compact", weights=[0.0] * 30)
+
+
+def test_unified_variant_is_not_shipped() -> None:
+    with pytest.raises(ValueError, match=r"variant must be one of \('compact', 'primary', 'linear', 'linear30'\)"):
+        Optimizer(variant="unified")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="variant must be one of"):
+        einpath_find_path(["ab", "bc", "cd"], "ad", dict.fromkeys("abcd", 2), variant="unified")  # type: ignore[arg-type]
+    inputs, sd = _lattice(3, 3)
+    terms, labels, enc = _encode(inputs, (), sd)
+    args = (len(terms), len(labels), *enc)
+    kw = dict(mode=MODE_SINGLE, max_restarts=1, reconf_k=0, reconf_sweeps=0, max_time_ms=0.0, seed=1)
+    with pytest.raises(ValueError, match="unknown rule id 3"):
+        run_python_engine(*args, rule_id=3, **kw)
+    if get_c_lib() is not None:
+        with pytest.raises(RuntimeError, match="invalid_scoring_rule"):
+            run_c_engine(*args, rule_id=3, flags=0, **kw)

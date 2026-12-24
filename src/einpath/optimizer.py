@@ -13,11 +13,14 @@ Licensed under the Apache License, Version 2.0.
 
 from __future__ import annotations
 
+import bisect
+import heapq
+import itertools
 import math
 import time
 import warnings
-from collections import Counter
-from collections.abc import Collection, Mapping, Sequence
+from collections import Counter, defaultdict
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, get_args
 
@@ -30,7 +33,6 @@ from einpath._engine import (
     RULE_LINEAR,
     RULE_LINEAR_X,
     RULE_PRIMARY,
-    RULE_UNIFIED,
     EngineCapacityError,
     get_c_lib,
     run_c_engine,
@@ -44,17 +46,15 @@ from einpath._rules import (
 )
 
 try:
-    import opt_einsum as _opt_einsum
     from opt_einsum.paths import PathOptimizer as _BaseOptimizer
 except ImportError:  # pragma: no cover - verified explicitly in bare-import tests
-    _opt_einsum = None
 
     class _BaseOptimizer:  # type: ignore[no-redef]
         """Minimal base when opt_einsum is not installed."""
 
 
 Mode = Literal["1shot", "raw_1shot", "fast", "balanced"]
-Variant = Literal["compact", "primary", "linear", "unified", "linear30"]
+Variant = Literal["compact", "primary", "linear", "linear30"]
 Backend = Literal["auto", "c", "python"]
 PathFormat = Literal["linear", "ssa"]
 Path = list[tuple[int, ...]]
@@ -63,16 +63,19 @@ Term = frozenset[Any]
 DEFAULT_SEED = 20261223
 _EXACT_TENSORS = 7
 # v0.1.0 engine cap. Above it v0.1.0 returned opt_einsum's greedy path; v0.2 runs the engine there
-# and also computes that greedy path, keeping whichever has fewer exact FLOPs ("greedy guard"), so
-# large networks are never worse than under v0.1.0. Standard sizes are untouched (bit-exact).
+# and also computes the same greedy path (with the built-in copy below), keeping whichever has fewer
+# exact FLOPs ("greedy guard"). Standard sizes are untouched (bit-exact with v0.1.0).
 LEGACY_ENGINE_CAP = 2048
+# Up to this many tensors a memory-limited greedy path is opt_einsum's own memory-limited greedy
+# (copied below). That search costs O(n^3) and recurses once per step in opt_einsum, so larger
+# networks use the plain greedy path trimmed to the memory limit instead.
+_BRANCH_GREEDY_MAX_TENSORS = 512
 _UNLIMITED: frozenset[Any] = frozenset({None, -1, math.inf})
 
 _RULE_IDS: dict[str, int] = {
     "compact": RULE_COMPACT,
     "primary": RULE_PRIMARY,
     "linear": RULE_LINEAR,
-    "unified": RULE_UNIFIED,
     "linear30": RULE_LINEAR_X,
 }
 
@@ -160,12 +163,19 @@ def _ssa_exact_cost(
 
 def ssa_to_linear(n_tensors: int, ssa_path: Sequence[tuple[int, ...]]) -> Path:
     """Convert static-single-assignment contraction pairs to opt_einsum linear indices."""
+    # New ids are larger than every live id, so the live list stays sorted and a binary search
+    # finds each position (a per-step lookup table would cost O(n^2) on large networks).
     active_ids = list(range(n_tensors))
     out: Path = []
     next_id = n_tensors
     for step in ssa_path:
-        pos_map = {nid: i for i, nid in enumerate(active_ids)}
-        positions = sorted(pos_map[nid] for nid in step)
+        positions = []
+        for nid in step:
+            pos = bisect.bisect_left(active_ids, nid)
+            if pos == len(active_ids) or active_ids[pos] != nid:
+                raise KeyError(nid)
+            positions.append(pos)
+        positions.sort()
         out.append(tuple(positions))
         for p in reversed(positions):
             active_ids.pop(p)
@@ -244,61 +254,253 @@ def _step_flops(involved: frozenset[Any], inner: bool, n_picked: int, size_dict:
 
 def _total_flops(terms: list[Term], out: Term, size_dict: Mapping[Any, int], path: Path) -> int:
     remaining = list(terms)
+    uses = Counter(ix for t in terms for ix in t)  # live tensors holding each index
     total = 0
     for step in path:
         picked = [remaining.pop(i) for i in sorted(step, reverse=True)]
         involved = frozenset[Any]().union(*picked)
-        result = involved & out.union(*remaining)
+        for t in picked:
+            uses.subtract(t)
+        result = frozenset(ix for ix in involved if ix in out or uses[ix] > 0)
+        uses.update(result)
         total += _step_flops(involved, bool(involved - result), len(picked), size_dict)
         remaining.append(result)
     return total
 
 
-def _pure_greedy(
-    terms: list[Term], out: Term, size_dict: Mapping[Any, int], limit: int | None
-) -> Path:
-    """Zero-dependency greedy fallback when opt_einsum is absent and limits are exceeded."""
-    rem = list(terms)
-    path: Path = []
-    while len(rem) > 1:
-        uses = Counter(ix for t in rem for ix in t)
-        best_pair: tuple[int, int] | None = None
-        best_key: tuple[int, int, int] | None = None
-        n_rem = len(rem)
-        for i in range(n_rem):
-            ti = rem[i]
-            sa = math.prod(int(size_dict[ix]) for ix in ti)
-            for j in range(i + 1, n_rem):
-                tj = rem[j]
-                if not (ti & tj) and best_pair is not None:
+# ---------------------------------------------------------------------------------------------
+# Built-in greedy search: the reference path of the greedy guard and the path of every fallback
+# ---------------------------------------------------------------------------------------------
+# These are dependency-free copies of opt_einsum 3.4's greedy searches. They follow it step by step,
+# including its tie-breaking, so they return the same paths (the test suite checks this), and the
+# guard and the fallbacks behave the same whether or not opt_einsum is installed.
+
+
+def _size(ixs: Iterable[Any], sizes: Mapping[Any, int]) -> int:
+    total = 1
+    for ix in ixs:
+        total *= sizes[ix]
+    return total
+
+
+def _int_sizes(terms: Sequence[Term], size_dict: Mapping[Any, int]) -> dict[Any, int]:
+    return {ix: int(size_dict[ix]) for ix in frozenset().union(*terms)}
+
+
+def _greedy_ssa(terms: Sequence[Term], out: Term, sizes: Mapping[Any, int]) -> list[tuple[int, int]]:
+    """Greedy SSA path, the same as ``opt_einsum.paths.greedy`` without a memory limit.
+
+    Three stages: multiply duplicate inputs, repeatedly contract the pair that shrinks memory the
+    most (ties broken by tensor id), then join what is left with outer products.
+    """
+    # An index on every tensor can only be summed at the very end, so it acts like an output.
+    output = out | frozenset.intersection(*terms)
+    remaining: dict[Term, int] = {}
+    ssa_ids = itertools.count(len(terms))
+    ssa_path: list[tuple[int, int]] = []
+    for ssa_id, key in enumerate(terms):
+        if key in remaining:
+            ssa_path.append((remaining[key], ssa_id))
+            remaining[key] = next(ssa_ids)
+        else:
+            remaining[key] = ssa_id
+
+    dim_to_keys: defaultdict[Any, set[Term]] = defaultdict(set)
+    for key in remaining:
+        for dim in key - output:
+            dim_to_keys[dim].add(key)
+    ref2 = {dim for dim, keys in dim_to_keys.items() if len(keys) >= 2} - output
+    ref3 = {dim for dim, keys in dim_to_keys.items() if len(keys) >= 3} - output
+    footprints = {key: _size(key, sizes) for key in remaining}
+
+    def candidate(k1: Term, k2: Term) -> tuple[tuple[int, int, int], Term, Term, Term]:
+        either = k1 | k2
+        two = k1 & k2
+        k12 = (either & output) | (two & ref3) | ((either - two) & ref2)
+        cost = _size(k12, sizes) - footprints[k1] - footprints[k2]
+        id1, id2 = remaining[k1], remaining[k2]
+        if id1 > id2:
+            k1, id1, k2, id2 = k2, id2, k1, id1
+        return (cost, id2, id1), k1, k2, k12
+
+    queue: list[tuple[tuple[int, int, int], Term, Term, Term]] = []
+    for dim_keys in dim_to_keys.values():
+        keys = sorted(dim_keys, key=remaining.__getitem__)
+        for i, k1 in enumerate(keys[:-1]):
+            heapq.heappush(queue, min(candidate(k1, k2) for k2 in keys[i + 1 :]))
+
+    while queue:
+        _, k1, k2, k12 = heapq.heappop(queue)
+        if k1 not in remaining or k2 not in remaining:
+            continue  # stale candidate
+        ssa_id1 = remaining.pop(k1)
+        ssa_id2 = remaining.pop(k2)
+        for dim in k1 - output:
+            dim_to_keys[dim].remove(k1)
+        for dim in k2 - output:
+            dim_to_keys[dim].remove(k2)
+        ssa_path.append((ssa_id1, ssa_id2))
+        if k12 in remaining:
+            ssa_path.append((remaining[k12], next(ssa_ids)))
+        else:
+            for dim in k12 - output:
+                dim_to_keys[dim].add(k12)
+        remaining[k12] = next(ssa_ids)
+        for dim in k1 | (k2 - output):  # opt_einsum updates exactly these reference counts
+            count = len(dim_to_keys[dim])
+            if count <= 1:
+                ref2.discard(dim)
+                ref3.discard(dim)
+            elif count == 2:
+                ref2.add(dim)
+                ref3.discard(dim)
+            else:
+                ref2.add(dim)
+                ref3.add(dim)
+        footprints[k12] = _size(k12, sizes)
+        k2s = {k for dim in k12 for k in dim_to_keys[dim]}
+        k2s.discard(k12)
+        if k2s:
+            heapq.heappush(queue, min(candidate(k12, k) for k in k2s))
+
+    final = [(_size(key & output, sizes), ssa_id, key) for key, ssa_id in remaining.items()]
+    heapq.heapify(final)
+    _, ssa_id1, k1 = heapq.heappop(final)
+    while final:
+        _, ssa_id2, k2 = heapq.heappop(final)
+        ssa_path.append((min(ssa_id1, ssa_id2), max(ssa_id1, ssa_id2)))
+        k12 = (k1 | k2) & output
+        _, ssa_id1, k1 = heapq.heappushpop(final, (_size(k12, sizes), next(ssa_ids), k12))
+    return ssa_path
+
+
+def _branch_greedy_ssa(
+    terms: Sequence[Term], out: Term, sizes: Mapping[Any, int], limit: int
+) -> list[tuple[int, ...]]:
+    """Memory-limited greedy SSA path, the same as ``opt_einsum.paths.greedy`` with a memory limit.
+
+    opt_einsum answers that call with a one-branch depth-first search (``branch(nbranch=1)``) that
+    recurses once per contraction. This copy runs the same search as a loop, so it has no recursion
+    limit, and it keeps a count of index uses so each candidate costs O(legs) instead of O(n).
+    """
+    inputs: tuple[Term, ...] = tuple(terms)
+    size_cache: dict[Term, int] = {k: _size(k, sizes) for k in inputs}
+    result_cache: dict[tuple[Term, Term], tuple[Term, int]] = {}
+    uses = Counter(ix for t in inputs for ix in t)  # tensors still to contract holding each index
+    best_flops: float = math.inf
+    best_size: float = math.inf
+    best_path: tuple[tuple[int, ...], ...] | None = None
+    best_progress: dict[int, float] = {}
+    path: tuple[tuple[int, ...], ...] = ()
+    remaining = set(range(len(inputs)))
+    flops = 0
+    size = 0
+    while len(remaining) > 1:
+        level = len(inputs)
+        oversize_flops: int | None = None
+        candidates: list[tuple[int, int, int, int, tuple[int, int], Term]] = []
+        for include_outer in (False, True):
+            if include_outer and candidates:
+                break
+            for i, j in itertools.combinations(remaining, 2):
+                if i > j:
+                    i, j = j, i
+                k1, k2 = inputs[i], inputs[j]
+                if not include_outer and k1.isdisjoint(k2):
                     continue
-                involved = ti | tj
-                res = frozenset(
-                    ix for ix in involved if ix in out or uses[ix] > ((ix in ti) + (ix in tj))
-                )
-                s_out = math.prod(int(size_dict[ix]) for ix in res)
-                if limit is not None and s_out > limit:
+                hit = result_cache.get((k1, k2))
+                if hit is None:
+                    either = k1 | k2
+                    k12 = frozenset(
+                        ix for ix in either if ix in out or uses[ix] > (ix in k1) + (ix in k2)
+                    )
+                    inner = not (k1 & k2) <= k12
+                    hit = result_cache[(k1, k2)] = (k12, _size(either, sizes) * (2 if inner else 1))
+                k12, flops12 = hit
+                size12 = size_cache.get(k12)
+                if size12 is None:
+                    size12 = size_cache[k12] = _size(k12, sizes)
+                new_flops = flops + flops12
+                new_size = max(size, size12)
+                if not (new_flops, new_size) < (best_flops, best_size):
                     continue
-                sb = math.prod(int(size_dict[ix]) for ix in tj)
-                removed = s_out - (sa + sb)
-                flops = math.prod(int(size_dict[ix]) for ix in involved)
-                key = (0 if (ti & tj) else 1, removed, flops)
-                if best_key is None or key < best_key:
-                    best_key = key
-                    best_pair = (i, j)
-        if best_pair is None:
-            path.append(tuple(range(len(rem))))
+                progress = best_progress.get(level, math.inf)
+                if new_flops < progress:
+                    best_progress[level] = new_flops
+                elif new_flops > 4 * progress:
+                    continue
+                if size12 > limit:
+                    # Too big: end this path with one step that contracts everything left.
+                    if oversize_flops is None:
+                        live = frozenset(ix for ix, c in uses.items() if c > 0)
+                        factor = max(1, len(remaining) - 1) + (1 if live - out else 0)
+                        oversize_flops = _size(live, sizes) * factor
+                    if flops + oversize_flops < best_flops:
+                        best_flops = flops + oversize_flops
+                        best_path = (*path, tuple(remaining))
+                    continue
+                cost = size12 - size_cache[k1] - size_cache[k2]
+                candidates.append((cost, flops12, new_flops, new_size, (i, j), k12))
+        if not candidates:
             break
-        i, j = best_pair
-        ti = rem[i]
-        tj = rem[j]
-        rem.pop(j)
-        rem.pop(i)
-        involved = ti | tj
-        res = involved & out.union(*rem)
-        rem.append(res)
-        path.append((i, j))
-    return path
+        _, _, flops, size, (i, j), k12 = min(candidates)
+        uses.subtract(inputs[i])
+        uses.subtract(inputs[j])
+        uses.update(k12)
+        path = (*path, (i, j))
+        remaining = (remaining - {i, j}) | {len(inputs)}
+        inputs = (*inputs, k12)
+    else:
+        best_path = path
+    if best_path is None:  # not reachable: every level either continues or records an end step
+        best_path = (*path, tuple(remaining))
+    return list(best_path)
+
+
+def _sorted_pairs(ssa: Sequence[tuple[int, ...]]) -> list[tuple[int, int]]:
+    return [(min(a, b), max(a, b)) for a, b in ssa]
+
+
+def _greedy_path(terms: list[Term], out: Term, size_dict: Mapping[Any, int], limit: int | None) -> Path:
+    """Greedy path in linear format: opt_einsum's ``greedy`` (or, above 512 tensors with a memory
+    limit, the plain greedy path trimmed to that limit)."""
+    sizes = _int_sizes(terms, size_dict)
+    n = len(terms)
+    if limit is None:
+        return ssa_to_linear(n, _greedy_ssa(terms, out, sizes))
+    if n <= _BRANCH_GREEDY_MAX_TENSORS:
+        return ssa_to_linear(n, _branch_greedy_ssa(terms, out, sizes, limit))
+    ssa = _sorted_pairs(_greedy_ssa(terms, out, sizes))
+    return ssa_to_linear(n, _trim_to_memory_limit(terms, out, sizes, list(ssa), limit))
+
+
+_CAPACITY_HINTS = {
+    "graph_exceeds_engine_limits": "the network exceeds the engine limits",
+    "out_of_memory": "the engine could not allocate enough memory",
+    "graph_exceeds_engine_work_limit": (
+        "the engine's work guard rejected the network: a very dense hyperedge, a tensor that "
+        "touches thousands of others, or many disconnected pieces would make the search too slow"
+    ),
+}
+
+
+def _capacity_reason(exc: EngineCapacityError) -> str:
+    text = str(exc)
+    for name, hint in _CAPACITY_HINTS.items():
+        if text.endswith(name):
+            return f"{text} ({hint})"
+    return text
+
+
+def _validate_terms(inputs: Sequence[Collection[Any]], output: Collection[Any]) -> tuple[list[Term], Term]:
+    terms = [frozenset(term) for term in inputs]
+    out = frozenset(output)
+    if not terms:
+        raise ValueError("at least one input term is needed")
+    unknown = out.difference(*terms)
+    if unknown:
+        raise ValueError(f"output indices {sorted(map(str, unknown))} appear in no input")
+    return terms, out
 
 
 class Optimizer(_BaseOptimizer):
@@ -313,9 +515,10 @@ class Optimizer(_BaseOptimizer):
         - ``"fast"``: 50 ms multi-start search with ``k=7`` DP polish on the top-4 diverse trees.
         - ``"balanced"``: 250 ms multi-start search with ``k=7`` DP polish on the top-4 diverse trees.
     variant:
-        ``"compact"`` (default, 10-line nonlinear rule), ``"primary"``, ``"unified"`` (v0.2 rule
-        with exact elimination / fill-in features), ``"linear"`` (24-feature linear control), or
-        ``"linear30"`` (30-feature linear control).
+        ``"compact"`` (default, 10-line nonlinear rule), ``"primary"``, ``"linear"`` (24-feature
+        linear rule for custom weights), or ``"linear30"`` (experimental and opt-in: a 30-feature
+        linear rule that adds six exact MinFill / min-degree features; it helps on graph-like
+        networks but makes sliced circuits and large regular lattices much worse, see the README).
     time_budget_ms:
         Optional custom wall-clock budget in milliseconds. When set to a positive number, enables
         multi-start search with that budget regardless of ``mode``.
@@ -328,6 +531,17 @@ class Optimizer(_BaseOptimizer):
     weights:
         Optional weight vector for the linear variants (24 elements for ``"linear"``, 30 for
         ``"linear30"``; defaults to the pre-fitted CMA-ES linear control weights).
+
+    Networks above 2,048 tensors or indices also get the plain greedy path, and the result is
+    whichever has fewer exact FLOPs. Networks the engine cannot take (more than 16,384 tensors or
+    32,768 indices, a graph its work guard rejects, or an allocation failure) get the greedy path
+    with a ``RuntimeWarning``. The greedy path is einpath's built-in copy of ``opt_einsum``'s
+    default greedy, so this works the same with or without ``opt_einsum`` installed, for
+    ``Optimizer``, ``find_path`` and the ``cotengra`` bridge alike.
+
+    Path finding keeps no state between calls, so one ``Optimizer`` can serve several threads.
+    ``last_search`` is overwritten by every call, though: if you read it, give each thread its own
+    ``Optimizer``.
     """
 
     def __init__(
@@ -410,32 +624,63 @@ class Optimizer(_BaseOptimizer):
         *,
         _flags: int = 0,
     ) -> tuple[list[tuple[int, int]], SearchStats]:
-        """Run the contraction engine and return ``(ssa_path, SearchStats)``."""
+        """Return ``(ssa_path, SearchStats)``; step ``k`` of the SSA path creates node ``n + k``.
+
+        Networks the engine cannot take get the built-in greedy path with a ``RuntimeWarning``,
+        exactly as in ``__call__``.
+        """
         t0 = time.perf_counter()
-        terms = [frozenset(term) for term in inputs]
-        out = frozenset(output)
-        if not terms:
-            raise ValueError("at least one input term is needed")
-        unknown = out.difference(*terms)
-        if unknown:
-            raise ValueError(f"output indices {sorted(map(str, unknown))} appear in no input")
+        terms, out = _validate_terms(inputs, output)
+        ssa, stats = self._plan(terms, out, size_dict, t0, _flags)
+        if ssa is None:
+            ssa = _sorted_pairs(_greedy_ssa(terms, out, _int_sizes(terms, size_dict)))
+            stats = SearchStats("fallback_greedy", 1, 0, (time.perf_counter() - t0) * 1000.0)
+        self.last_search = stats
+        return ssa, stats
+
+    def _plan(
+        self, terms: list[Term], out: Term, size_dict: Mapping[Any, int], t0: float, flags: int
+    ) -> tuple[list[tuple[int, int]] | None, SearchStats]:
+        """Shared planner behind ``search_ssa``, ``__call__``, ``find_path`` and the cotengra bridge.
+
+        Returns ``(None, stats)`` after warning when the engine cannot take the network; the
+        caller then builds the greedy fallback path (with or without a memory limit).
+        """
         n = len(terms)
         if n == 1:
-            stats = SearchStats("python", 1, 0, (time.perf_counter() - t0) * 1000.0)
-            self.last_search = stats
-            return [], stats
+            return [], SearchStats("python", 1, 0, (time.perf_counter() - t0) * 1000.0)
         if n == 2:
-            stats = SearchStats("python", 1, 0, (time.perf_counter() - t0) * 1000.0)
-            self.last_search = stats
-            return [(0, 1)], stats
+            return [(0, 1)], SearchStats("python", 1, 0, (time.perf_counter() - t0) * 1000.0)
 
         labels = _searched_labels(terms, size_dict)
         if n > MAX_TENSORS or len(labels) > MAX_INDICES:
-            raise ValueError(
-                f"{n} tensors with {len(labels)} indices exceed engine limits "
+            reason = (
+                f"{n} tensors with {len(labels)} indices exceed einpath's engine limits "
                 f"({MAX_TENSORS} tensors, {MAX_INDICES} indices)"
             )
+        else:
+            try:
+                ssa, stats = self._run_engine(terms, out, size_dict, labels, t0, flags)
+            except EngineCapacityError as exc:
+                reason = _capacity_reason(exc)
+            else:
+                if n > LEGACY_ENGINE_CAP or len(labels) > LEGACY_ENGINE_CAP:
+                    ssa, stats = self._greedy_guard(terms, out, size_dict, ssa, stats, t0)
+                return ssa, stats
+        # stacklevel 4: warn <- _plan <- search_ssa / __call__ <- the caller
+        warnings.warn(f"{reason}; falling back to greedy search", RuntimeWarning, stacklevel=4)
+        return None, SearchStats("fallback_greedy", 1, 0, (time.perf_counter() - t0) * 1000.0)
 
+    def _run_engine(
+        self,
+        terms: list[Term],
+        out: Term,
+        size_dict: Mapping[Any, int],
+        labels: list[Any],
+        t0: float,
+        flags: int,
+    ) -> tuple[list[tuple[int, int]], SearchStats]:
+        n = len(terms)
         offsets, flat, idx_dim, idx_log2, idx_is_output = _encode_csr(terms, out, size_dict, labels)
         cfg = self._resolve_config(n)
         rule_id = _RULE_IDS[self.variant]
@@ -458,9 +703,9 @@ class Optimizer(_BaseOptimizer):
                 reconf_sweeps=cfg.reconf_sweeps,
                 max_time_ms=cfg.budget_ms,
                 seed=self.seed,
-                flags=_flags,
+                flags=flags,
             )
-            stats = SearchStats(
+            return ssa, SearchStats(
                 backend="c",
                 restarts=int(res.restarts_run),
                 reconf_swaps=int(res.reconf_swaps),
@@ -469,39 +714,32 @@ class Optimizer(_BaseOptimizer):
                 log10_flops=float(res.log10_flops),
                 log2_peak=float(res.log2_peak),
             )
-        else:
-            ssa, res_py = run_python_engine(
-                n,
-                len(labels),
-                offsets,
-                flat,
-                idx_dim,
-                idx_log2,
-                idx_is_output,
-                mode=cfg.engine_mode,
-                rule_id=rule_id,
-                weights=self._weights,
-                max_restarts=cfg.max_restarts,
-                reconf_k=cfg.reconf_k,
-                reconf_sweeps=cfg.reconf_sweeps,
-                max_time_ms=cfg.budget_ms,
-                seed=self.seed,
-            )
-            stats = SearchStats(
-                backend="python",
-                restarts=res_py.restarts_run,
-                reconf_swaps=res_py.reconf_swaps,
-                wall_ms=(time.perf_counter() - t0) * 1000.0,
-                memory_limited=False,
-                log10_flops=res_py.log10_flops,
-                log2_peak=res_py.log2_peak,
-            )
-
-        if (n > LEGACY_ENGINE_CAP or len(labels) > LEGACY_ENGINE_CAP) and _opt_einsum is not None:
-            ssa, stats = self._greedy_guard(terms, out, size_dict, list(ssa), stats, t0)
-
-        self.last_search = stats
-        return ssa, stats
+        ssa, res_py = run_python_engine(
+            n,
+            len(labels),
+            offsets,
+            flat,
+            idx_dim,
+            idx_log2,
+            idx_is_output,
+            mode=cfg.engine_mode,
+            rule_id=rule_id,
+            weights=self._weights,
+            max_restarts=cfg.max_restarts,
+            reconf_k=cfg.reconf_k,
+            reconf_sweeps=cfg.reconf_sweeps,
+            max_time_ms=cfg.budget_ms,
+            seed=self.seed,
+        )
+        return ssa, SearchStats(
+            backend="python",
+            restarts=res_py.restarts_run,
+            reconf_swaps=res_py.reconf_swaps,
+            wall_ms=(time.perf_counter() - t0) * 1000.0,
+            memory_limited=False,
+            log10_flops=res_py.log10_flops,
+            log2_peak=res_py.log2_peak,
+        )
 
     def _greedy_guard(
         self,
@@ -512,9 +750,8 @@ class Optimizer(_BaseOptimizer):
         stats: SearchStats,
         t0: float,
     ) -> tuple[list[tuple[int, int]], SearchStats]:
-        """Above the v0.1.0 cap, keep the engine path unless opt_einsum greedy is strictly cheaper."""
-        assert _opt_einsum is not None
-        g_ssa = _linear_to_ssa(len(terms), _opt_einsum.paths.greedy(terms, out, dict(size_dict)))
+        """Above the v0.1.0 cap, keep the engine path unless the greedy path is strictly cheaper."""
+        g_ssa = _sorted_pairs(_greedy_ssa(terms, out, _int_sizes(terms, size_dict)))
         e_cost = _ssa_exact_cost(terms, out, size_dict, ssa)
         g_cost = _ssa_exact_cost(terms, out, size_dict, g_ssa)
         if g_cost >= e_cost:
@@ -547,41 +784,19 @@ class Optimizer(_BaseOptimizer):
     ) -> Path:
         """Return a contraction path in ``opt_einsum``'s recycled-position (linear) format."""
         t0 = time.perf_counter()
-        terms = [frozenset(term) for term in inputs]
-        out = frozenset(output)
-        if not terms:
-            raise ValueError("at least one input term is needed")
-        unknown = out.difference(*terms)
-        if unknown:
-            raise ValueError(f"output indices {sorted(map(str, unknown))} appear in no input")
+        terms, out = _validate_terms(inputs, output)
         if len(terms) <= 2:
             path = [tuple(range(len(terms)))]
             self.last_search = SearchStats("c" if (self.backend != "python" and get_c_lib()) else "python", 1, 0, (time.perf_counter() - t0) * 1000.0)
             return path
 
         limit = None if memory_limit in _UNLIMITED else int(memory_limit)
-        labels = _searched_labels(terms, size_dict)
-
-        if len(terms) > MAX_TENSORS or len(labels) > MAX_INDICES:
-            path, restarts = self._fallback_oversized(terms, out, size_dict, limit, len(labels))
+        ssa_path, stats = self._plan(terms, out, size_dict, t0, 0)
+        if ssa_path is None:
+            path = _greedy_path(terms, out, size_dict, limit)
             self.last_search = SearchStats(
                 backend="fallback_greedy",
-                restarts=restarts,
-                reconf_swaps=0,
-                wall_ms=(time.perf_counter() - t0) * 1000.0,
-                memory_limited=limit is not None,
-            )
-            return path
-
-        try:
-            ssa_path, stats = self.search_ssa(terms, out, size_dict)
-        except EngineCapacityError as exc:
-            path, restarts = self._fallback_oversized(
-                terms, out, size_dict, limit, len(labels), reason=str(exc)
-            )
-            self.last_search = SearchStats(
-                backend="fallback_greedy",
-                restarts=restarts,
+                restarts=1,
                 reconf_swaps=0,
                 wall_ms=(time.perf_counter() - t0) * 1000.0,
                 memory_limited=limit is not None,
@@ -595,10 +810,7 @@ class Optimizer(_BaseOptimizer):
             if trimmed != ssa_path:
                 limited = True
                 trimmed_lin = ssa_to_linear(len(terms), trimmed)
-                if _opt_einsum is not None:
-                    greedy_lin = list(_opt_einsum.paths.greedy(terms, out, dict(size_dict), limit))
-                else:
-                    greedy_lin = _pure_greedy(terms, out, size_dict, limit)
+                greedy_lin = _greedy_path(terms, out, size_dict, limit)
                 path = min(
                     trimmed_lin,
                     greedy_lin,
@@ -616,36 +828,6 @@ class Optimizer(_BaseOptimizer):
             greedy_guard=stats.greedy_guard,
         )
         return path
-
-    def _fallback_oversized(
-        self,
-        terms: list[Term],
-        out: Term,
-        size_dict: Mapping[Any, int],
-        limit: int | None,
-        n_labels: int,
-        reason: str | None = None,
-    ) -> tuple[Path, int]:
-        detail = reason or (
-            f"{len(terms)} tensors with {n_labels} indices exceed einpath's engine limits "
-            f"({MAX_TENSORS} tensors, {MAX_INDICES} indices)"
-        )
-        warnings.warn(
-            f"{detail}; falling back to greedy search",
-            RuntimeWarning,
-            stacklevel=3,
-        )
-        budget_ms = (
-            self.time_budget_ms
-            if self.time_budget_ms is not None
-            else _MODES[self.mode].budget_ms
-        )
-        if _opt_einsum is not None:
-            if budget_ms > 0.0 and limit is None:
-                search = _opt_einsum.RandomGreedy(max_repeats=100_000, max_time=budget_ms / 1000.0)
-                return list(search(terms, out, dict(size_dict))), len(search.costs)
-            return list(_opt_einsum.paths.greedy(terms, out, dict(size_dict), limit)), 1
-        return _pure_greedy(terms, out, size_dict, limit), 1
 
 
 def find_path(
@@ -678,6 +860,8 @@ def find_path(
     path_format:
         ``"linear"`` (default, compatible with ``opt_einsum`` / ``np.einsum`` / ``cotengra``)
         or ``"ssa"`` (static-single-assignment node IDs).
+
+    The greedy guard and the greedy fallback (see :class:`Optimizer`) apply in both formats.
     """
     if path_format not in get_args(PathFormat):
         raise ValueError(f"path_format must be one of {get_args(PathFormat)}, got {path_format!r}")

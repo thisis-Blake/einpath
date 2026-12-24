@@ -41,6 +41,6 @@ python benchmarks/bench_pace_sharpsat.py \
     --output pace_sharpsat_results.json
 ```
 
-Since v0.2 this script also runs the opt-in `variant="unified"` and `variant="linear30"` rules with `cotengra` `k=8` (`unified_1shot_k8`, `linear30_1shot_k8`) and compares each against `MinFill` + `k=8`. That produces the v0.2 row of the PACE 2017 / `#SAT` table in the main README.
+Since v0.2 this script also runs the opt-in, experimental `variant="linear30"` rule with `cotengra` `k=8` (`linear30_1shot_k8`) and compares it against `MinFill` + `k=8`. That produces the `linear30` row of the PACE 2017 / `#SAT` table in the main README.
 
 In addition to exact big-integer FLOP/memory checks and `cotengra.ContractionTree` parity, every tree on PACE 2017 and `#SAT` is audited against all three tree-decomposition axioms (vertex coverage, edge/clause containment, and running intersection), and all 13 exact PACE 2017 instances are checked against their certified optimal treewidth lower bound.

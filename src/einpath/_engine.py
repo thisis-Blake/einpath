@@ -20,14 +20,21 @@ from pathlib import Path
 
 from einpath._rules import NUM_FEATURES, NUM_FEATURES_V1
 
-ABI_VERSION = 2
+ABI_VERSION = 3
 MAX_TENSORS = 16384
 MAX_INDICES = 32768
+
+# Work guard ceilings, identical to the C99 engine (see the header of einpath_engine.c): tensor
+# pairs met while building the adjacency, distinct adjacent tensor pairs, and estimated rollout
+# work. Graphs above any of them are rejected with EngineCapacityError so callers fall back.
+MAX_PAIR_INCIDENCE = 1 << 26
+MAX_ADJ_PAIRS = 1 << 20
+MAX_WORK_ESTIMATE = 1 << 34
 
 RULE_COMPACT = 0
 RULE_PRIMARY = 1
 RULE_LINEAR = 2
-RULE_UNIFIED = 3
+# Rule id 3 is reserved: it belonged to an experimental rule that was never released.
 RULE_LINEAR_X = 4
 
 RULE_WEIGHT_COUNTS: dict[int, int] = {RULE_LINEAR: NUM_FEATURES_V1, RULE_LINEAR_X: NUM_FEATURES}
@@ -36,6 +43,8 @@ MODE_SINGLE = 0
 MODE_MULTISTART = 1
 
 FLAG_NO_INCREMENTAL = 1
+# Testing aid: validate the graph and run the work guard only (no path; used by the test suite).
+FLAG_GUARD_ONLY = 2
 
 EINPATH_OK = 0
 EINPATH_ERR_LIMITS = 1
@@ -43,6 +52,7 @@ EINPATH_ERR_INVALID_TREE = 2
 EINPATH_ERR_BAD_RULE = 3
 EINPATH_ERR_OOM = 4
 EINPATH_ERR_BAD_INPUT = 5
+EINPATH_ERR_WORK_LIMIT = 6
 
 ERROR_NAMES: dict[int, str] = {
     EINPATH_OK: "ok",
@@ -51,11 +61,16 @@ ERROR_NAMES: dict[int, str] = {
     EINPATH_ERR_BAD_RULE: "invalid_scoring_rule",
     EINPATH_ERR_OOM: "out_of_memory",
     EINPATH_ERR_BAD_INPUT: "malformed_graph_input",
+    EINPATH_ERR_WORK_LIMIT: "graph_exceeds_engine_work_limit",
 }
+
+# Error codes that mean "this graph is too big or too dense for the engine": callers fall back to a
+# greedy path instead of failing.
+CAPACITY_ERRORS = frozenset({EINPATH_ERR_LIMITS, EINPATH_ERR_OOM, EINPATH_ERR_WORK_LIMIT})
 
 
 class EngineCapacityError(RuntimeError):
-    """Raised when the C99 engine rejects a graph for size or memory reasons (callers may fall back)."""
+    """Raised when an engine rejects a graph for size, density, or memory reasons (callers may fall back)."""
 
 
 class EinpathGraphC(ctypes.Structure):
@@ -358,7 +373,7 @@ def run_c_engine(
     )
     if rc != EINPATH_OK:
         reason = ERROR_NAMES.get(rc, f"error code {rc}")
-        if rc in (EINPATH_ERR_LIMITS, EINPATH_ERR_OOM):
+        if rc in CAPACITY_ERRORS:
             raise EngineCapacityError(f"einpath C99 engine failed: {reason}")
         raise RuntimeError(f"einpath C99 engine failed: {reason}")
     ssa_path = [(int(left[i]), int(right[i])) for i in range(n_tensors - 1)]
@@ -367,17 +382,22 @@ def run_c_engine(
 
 __all__ = [
     "ABI_VERSION",
+    "CAPACITY_ERRORS",
+    "EINPATH_ERR_WORK_LIMIT",
     "EINPATH_OK",
+    "FLAG_GUARD_ONLY",
     "FLAG_NO_INCREMENTAL",
+    "MAX_ADJ_PAIRS",
     "MAX_INDICES",
+    "MAX_PAIR_INCIDENCE",
     "MAX_TENSORS",
+    "MAX_WORK_ESTIMATE",
     "MODE_MULTISTART",
     "MODE_SINGLE",
     "RULE_COMPACT",
     "RULE_LINEAR",
     "RULE_LINEAR_X",
     "RULE_PRIMARY",
-    "RULE_UNIFIED",
     "RULE_WEIGHT_COUNTS",
     "EinpathOutC",
     "EngineCapacityError",
